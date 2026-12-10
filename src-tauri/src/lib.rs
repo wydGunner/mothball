@@ -13,6 +13,13 @@ struct AppState {
     open_error: Option<String>,
 }
 
+/// What a long operation is doing. Doesn't wait for the vault (the operation
+/// holds it), so the window can show progress instead of looking frozen.
+#[tauri::command]
+fn vault_progress() -> String {
+    vault_core::progress::get().to_string()
+}
+
 #[tauri::command]
 async fn vault_call(state: tauri::State<'_, AppState>, cmd: String, args: String) -> Result<String, String> {
     if let Some(e) = &state.open_error {
@@ -81,7 +88,7 @@ pub fn run() {
             app.manage(AppState { vault, open_error });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![vault_call])
+        .invoke_handler(tauri::generate_handler![vault_call, vault_progress])
         .run(tauri::generate_context!())
         .expect("error while running Mothball");
 }

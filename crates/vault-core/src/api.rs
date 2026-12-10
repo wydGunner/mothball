@@ -86,14 +86,14 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "symbols.toc" => symbols::toc_info(v, &s(a, "fileId")?),
         "symbols.references" => symbols::references(v, &s(a, "projectId")?, &s(a, "name")?, 200),
         "files.threemfInfo" => files::threemf_info(v, &s(a, "id")?),
-        "files.import" => files::import_op(
-            v,
-            &s(a, "projectId")?,
-            &strs(a, "paths").into_iter().map(PathBuf::from).collect::<Vec<_>>(),
-            &os(a, "destDir").unwrap_or_default(),
-            a.get("allowDuplicates").and_then(|x| x.as_bool()).unwrap_or(false),
-            os(a, "operation").as_deref() == Some("move"),
-        )
+        "files.import" => (|| {
+            let paths: Vec<PathBuf> = strs(a, "paths").into_iter().map(PathBuf::from).collect();
+            let unzip = a.get("unzip").and_then(|x| x.as_bool()).unwrap_or(false) && paths.iter().any(|p| is_zip(p));
+            // a zip's contents are copied out of it; the zip itself is never moved
+            let paths = if unzip { files::expand_zips(v, &paths)? } else { paths };
+            let move_files = os(a, "operation").as_deref() == Some("move") && !unzip;
+            files::import_op(v, &s(a, "projectId")?, &paths, &os(a, "destDir").unwrap_or_default(), a.get("allowDuplicates").and_then(|x| x.as_bool()).unwrap_or(false), move_files)
+        })()
         .and_then(|r| {
             // your "why" for bringing these in goes on the Timeline entry
             let note = os(a, "note").unwrap_or_default();
@@ -230,7 +230,12 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "snapshots.restore" => snapshots::restore(v, &s(a, "id")?),
         "snapshots.delete" => snapshots::delete(v, &s(a, "id")?).and_then(|_| ok()),
         "files.stopTracking" => files::stop_tracking(v, &strs(a, "ids"), a.get("keepVersions").and_then(|x| x.as_bool()).unwrap_or(false)),
-        "files.importPreview" => files::import_preview(v, &s(a, "projectId")?, &strs(a, "paths").into_iter().map(PathBuf::from).collect::<Vec<_>>(), &os(a, "destDir").unwrap_or_default()),
+        "files.importPreview" => (|| {
+            let paths: Vec<PathBuf> = strs(a, "paths").into_iter().map(PathBuf::from).collect();
+            let unzip = a.get("unzip").and_then(|x| x.as_bool()).unwrap_or(false);
+            let paths = if unzip { files::expand_zips(v, &paths)? } else { paths };
+            files::import_preview(v, &s(a, "projectId")?, &paths, &os(a, "destDir").unwrap_or_default())
+        })(),
         "files.updatePreview" => crate::update::preview(v, &s(a, "projectId")?, &strs(a, "paths").into_iter().map(PathBuf::from).collect::<Vec<_>>()),
         "files.update" => crate::update::apply_noted(v, &s(a, "projectId")?, &strs(a, "paths").into_iter().map(PathBuf::from).collect::<Vec<_>>(), a.get("removeMissing").and_then(|x| x.as_bool()).unwrap_or(false), &os(a, "note").unwrap_or_default()),
         "files.importBatches" => files::import_batches(v, &s(a, "projectId")?),
@@ -370,4 +375,8 @@ pub fn call(v: &Vault, cmd: &str, args_json: &str) -> String {
         Ok(d) => Json::obj().with("ok", true).with("data", d).to_string(),
         Err(e) => Json::obj().with("ok", false).with("error", e).to_string(),
     }
+}
+
+fn is_zip(p: &std::path::Path) -> bool {
+    p.is_file() && p.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false)
 }

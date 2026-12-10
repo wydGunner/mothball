@@ -168,7 +168,9 @@ fn make_plan(v: &Vault, project_id: &str, sources: &[PathBuf]) -> DbResult<Plan>
     let mut items = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut ignored = 0;
+    let _p = crate::progress::begin("Comparing with the project", dropped.len() as i64);
     for (k, src) in &dropped {
+        crate::progress::tick();
         let mut rel = if k.starts_with(&strip) { k[strip.len()..].to_string() } else { k.clone() };
         if rel.is_empty() {
             continue;
@@ -260,7 +262,9 @@ pub fn apply_noted(v: &Vault, project_id: &str, sources: &[PathBuf], remove_miss
     let start = now_ms();
     let (mut updated, mut added, mut errors) = (Vec::new(), Vec::new(), Vec::new());
     let mut written_ids: Vec<String> = Vec::new();
+    let _p = crate::progress::begin("Updating files", pl.items.len() as i64);
     for (rel, src, status, _old, new_sha) in &pl.items {
+        crate::progress::tick();
         if *status == "same" {
             continue;
         }

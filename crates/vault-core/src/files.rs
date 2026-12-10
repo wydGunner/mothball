@@ -314,9 +314,11 @@ pub fn scan(v: &Vault, project_id: &str) -> DbResult<ScanReport> {
         ));
     }
     let ig = Ignore::parse(&pr.s("ignore_globs"));
+    let _p = crate::progress::begin("Reading the project's files", 0);
     let w = walk(&root, &ig);
     let mut rep = ScanReport { errors: w.errors, ..Default::default() };
     rep.total = w.files.len();
+    crate::progress::set_total(w.files.len() as i64);
     let now = now_ms();
     let first_scan = v.db.scalar_i64("SELECT count(*) FROM files WHERE project_id=?", p![project_id])? == 0;
 
@@ -348,6 +350,7 @@ pub fn scan(v: &Vault, project_id: &str) -> DbResult<ScanReport> {
         let mut came_back: HashMap<String, (String, String)> = HashMap::new();
         // 1. paths that exist both on disk and in the index
         for (rel, seen) in &w.files {
+            crate::progress::tick();
             let Some(r) = by_path.get(rel) else { continue };
             let fid = r.s("id");
             let was_missing = r.s("state") != "present"; // missing, or deleted earlier and now back
@@ -803,12 +806,16 @@ pub fn list(v: &Vault, project_id: &str, filter: &Json) -> DbResult<Json> {
     let exts = ext_list.unwrap_or_default().join(",");
     let like = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
     let dir_like = dir.as_ref().map(|d| format!("{}/%", d.trim_end_matches('/').replace('%', "\\%").replace('_', "\\_")));
-    let sort = match filter.str_of("sort").as_deref() {
-        Some("size") => "f.size DESC",
-        Some("changed") => "f.last_changed DESC",
-        Some("name") => "f.name COLLATE NOCASE",
-        _ => "f.rel_path COLLATE NOCASE",
+    // column headers: each has a natural first direction (biggest, newest,
+    // A to Z); "reverse" flips it. The path breaks ties so the order is stable.
+    let rev = filter.get("reverse").and_then(|x| x.as_bool()).unwrap_or(false);
+    let (col, desc) = match filter.str_of("sort").as_deref() {
+        Some("size") => ("f.size", true),
+        Some("changed") => ("f.last_changed", true),
+        Some("name") => ("f.name COLLATE NOCASE", false),
+        _ => ("f.rel_path COLLATE NOCASE", false),
     };
+    let sort = format!("{col} {}, f.rel_path COLLATE NOCASE", if desc != rev { "DESC" } else { "ASC" });
     let rows = v.db.query(
         &format!(
             "{FILE_SELECT} WHERE f.project_id=? AND (?='' OR lower(f.rel_path) LIKE ? ESCAPE '\\')
@@ -1169,7 +1176,9 @@ pub fn import_op(v: &Vault, project_id: &str, sources: &[PathBuf], dest_rel_dir:
             queue.push((s.clone(), PathBuf::from(s.file_name().map(|x| x.to_os_string()).unwrap_or_default())));
         }
     }
+    let _p = crate::progress::begin(if move_files { "Moving files" } else { "Copying files" }, queue.len() as i64);
     for (src, sub) in queue {
+        crate::progress::tick();
         if src.starts_with(&root) {
             skipped.push(Json::obj().with("source", src.to_string_lossy().to_string()).with("reason", "already inside the project folder"));
             continue;
@@ -1263,6 +1272,57 @@ pub fn import_op(v: &Vault, project_id: &str, sources: &[PathBuf], dest_rel_dir:
 
 /// Dry run of an import: what would be copied where, with conflicts.
 /// Nothing on disk changes.
+/// Dropped .zip files, unpacked (to a temporary folder named after the zip)
+/// so their contents can be imported like a dropped folder. Other paths pass
+/// through. The same zip is unpacked once and reused (preview, then import);
+/// old unpacked copies are cleaned up.
+pub fn expand_zips(v: &Vault, sources: &[PathBuf]) -> DbResult<Vec<PathBuf>> {
+    let base = v.data_dir.join("tmp").join("unzip");
+    let mut out = Vec::new();
+    for src in sources {
+        let is_zip = src.is_file() && src.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false);
+        if !is_zip {
+            out.push(src.clone());
+            continue;
+        }
+        let m = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        let mt = m.modified().map(crate::util::system_time_ms).unwrap_or(0);
+        let key = &crate::util::sha256_bytes(format!("{}|{}|{mt}", src.display(), m.len()).as_bytes())[..16];
+        let stem = src.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "zip".into());
+        let dir = base.join(key);
+        let dest = dir.join(&stem);
+        if !dir.join(".done").exists() {
+            // tidy up copies from earlier drops (a day old)
+            if let Ok(rd) = std::fs::read_dir(&base) {
+                for e in rd.flatten() {
+                    let old = e.metadata().and_then(|m| m.modified()).map(|t| now_ms() - crate::util::system_time_ms(t) > 86_400_000).unwrap_or(false);
+                    if old {
+                        let _ = std::fs::remove_dir_all(e.path());
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+            let mut a = crate::zip::Archive::open(src).map_err(|e| format!("{}: {e}", src.display()))?;
+            let entries: Vec<_> = a.entries.iter().filter(|e| !e.name.ends_with('/') && !e.name.starts_with("__MACOSX/")).cloned().collect();
+            let _p = crate::progress::begin("Unpacking the zip", entries.len() as i64);
+            for e in &entries {
+                crate::progress::tick();
+                // never outside the folder ("zip slip")
+                let to = safe_join(&dest, &e.name.replace('\\', "/")).map_err(|_| format!("{} has an unsafe path inside: {}", src.display(), e.name))?;
+                let data = a.read(e, 4 << 30).map_err(|err| format!("{}: {err}", e.name))?;
+                if let Some(d) = to.parent() {
+                    std::fs::create_dir_all(d).map_err(|err| err.to_string())?;
+                }
+                std::fs::write(&to, data).map_err(|err| format!("{}: {err}", e.name))?;
+            }
+            std::fs::write(dir.join(".done"), b"").map_err(|e| e.to_string())?;
+        }
+        out.push(dest);
+    }
+    Ok(out)
+}
+
 pub fn import_preview(v: &Vault, project_id: &str, sources: &[PathBuf], dest_rel_dir: &str) -> DbResult<Json> {
     let pr = v.db.one("SELECT name, root_path, mode FROM projects WHERE id=?", p![project_id])?.ok_or("Project not found")?;
     let root = PathBuf::from(pr.s("root_path"));
@@ -1270,6 +1330,7 @@ pub fn import_preview(v: &Vault, project_id: &str, sources: &[PathBuf], dest_rel
         return Err(format!("Project folder {} is not reachable", root.display()));
     }
     let dest_dir = safe_join(&root, dest_rel_dir)?;
+    let _p = crate::progress::begin("Checking the dropped files", 0);
     let mut items = Vec::new();
     let mut planned: HashSet<PathBuf> = HashSet::new();
     let mut add = |src: PathBuf, sub: String, items: &mut Vec<Json>| -> DbResult<()> {
@@ -1279,11 +1340,16 @@ pub fn import_preview(v: &Vault, project_id: &str, sources: &[PathBuf], dest_rel
             status = "skip";
             detail = "already inside this project's folder".into();
         }
-        let h = if status == "copy" { sha256_file(&src).ok() } else { None };
-        if status == "copy" && h.is_none() {
+        crate::progress::tick();
+        // "identical to" needs the content, but only a same-size file can be
+        // identical: read it only then (a big drop opens in seconds, not minutes)
+        let size = std::fs::metadata(&src).map(|m| m.len() as i64);
+        if status == "copy" && size.is_err() {
             status = "error";
             detail = "can't be read".into();
         }
+        let maybe_dup = status == "copy" && size.as_ref().is_ok_and(|n| v.db.one("SELECT 1 FROM files WHERE project_id=? AND size=? AND state='present' LIMIT 1", p![project_id, *n]).ok().flatten().is_some());
+        let h = if maybe_dup { sha256_file(&src).ok() } else { None };
         if let (Some(h), "copy") = (&h, status) {
             if let Some(d) = v.db.one("SELECT rel_path FROM files WHERE project_id=? AND sha256=? AND state='present'", p![project_id, h.clone()])? {
                 status = "skip";
@@ -2603,5 +2669,35 @@ mod tests {
         let ig2 = Ignore::parse("scripts/old/test.gsc");
         assert!(ig2.skip_file("test.gsc", "scripts/old/test.gsc"));
         assert!(!ig2.skip_file("test.gsc", "scripts/test.gsc"));
+    }
+}
+
+#[cfg(test)]
+mod zip_import_tests {
+    use crate::json::Json;
+    use std::fs;
+
+    #[test]
+    fn a_dropped_zip_is_unpacked_into_the_project() {
+        let (t, v) = crate::testutil::vault();
+        let src = t.0.join("dl/Weapons");
+        fs::create_dir_all(src.join("sounds")).unwrap();
+        fs::write(src.join("ak47.json"), "{}").unwrap();
+        fs::write(src.join("sounds/shot.wav"), "wav").unwrap();
+        let z = t.0.join("dl/Weapons.zip");
+        crate::zip::zip_dir(&src, &z).unwrap();
+        let pid = crate::api::dispatch(&v, "projects.create", &Json::obj().with("name", "Mod")).unwrap().str_of("id").unwrap();
+        let paths = || Json::Arr(vec![Json::from(z.to_string_lossy().to_string())]);
+        let pv = crate::api::dispatch(&v, "files.importPreview", &Json::obj().with("projectId", pid.as_str()).with("paths", paths()).with("unzip", true)).unwrap();
+        assert_eq!(pv.get("items").unwrap().as_arr().unwrap().len(), 2, "{}", pv.to_string());
+        let r = crate::api::dispatch(&v, "files.import", &Json::obj().with("projectId", pid.as_str()).with("paths", paths()).with("unzip", true).with("operation", "move")).unwrap();
+        assert_eq!(r.get("imported").unwrap().as_arr().unwrap().len(), 2);
+        let root = std::path::PathBuf::from(crate::projects::get(&v, &pid).unwrap().str_of("rootPath").unwrap());
+        assert_eq!(fs::read_to_string(root.join("Weapons/sounds/shot.wav")).unwrap(), "wav");
+        assert!(z.exists(), "the zip itself is never moved");
+        // without unzip, the zip is copied as a file
+        let r = crate::api::dispatch(&v, "files.import", &Json::obj().with("projectId", pid.as_str()).with("paths", paths())).unwrap();
+        assert_eq!(r.get("imported").unwrap().as_arr().unwrap().len(), 1);
+        assert!(root.join("Weapons.zip").exists());
     }
 }

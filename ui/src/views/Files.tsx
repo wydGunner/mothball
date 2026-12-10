@@ -6,6 +6,7 @@ import { useFileActions, TEXT_EDITABLE, type FileRef } from '../fileActions';
 import {
   LuFolder, LuFolderOpen, LuChevronRight, LuChevronDown, LuSearch, LuExternalLink, LuFolderSearch, LuCopy, LuTriangleAlert,
   LuUpload, LuEye, LuFilter, LuCode, LuTextSelect, LuSave, LuArrowLeft, LuMaximize2, LuMinimize2, LuTrash2, LuArchiveRestore, LuEllipsis, LuShieldCheck, LuPencil, LuLink2, LuX, LuHistory, LuGitCommitHorizontal, LuFileQuestion, LuCopyCheck, LuCircleCheck, LuPlus, LuImage, LuInfo,
+  LuArrowUp, LuArrowDown,
 } from 'react-icons/lu';
 import { forgetEditor, markDirty } from '../unsaved';
 import { call, isTauri, openPath, pickFiles, revealPath, type FileDetail, type FileDocs, type VFile } from '../ipc';
@@ -36,7 +37,6 @@ function buildTree(dirs: { path: string; files: number }[]): DirNode {
   return root;
 }
 
-const FILE_SORTS: [string, string][] = [['path', 'Path'], ['name', 'Name'], ['changed', 'Last changed'], ['size', 'Size']];
 type GroupBy = 'none' | 'folder' | 'type' | 'ext';
 const GROUP_BYS: [GroupBy, string][] = [['none', 'No grouping'], ['folder', 'Folder'], ['type', 'File type'], ['ext', 'Extension']];
 const KINDS = ['code', 'document', 'config', 'image', 'mesh', 'model', 'gcode', 'archive', 'engine', 'audio', 'video', 'electronics', 'binary', 'font', 'other'];
@@ -47,7 +47,14 @@ export function FilesTab({ ctx }: { ctx: ProjectCtx }) {
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState('');
   const [show, setShow] = useState<'all' | 'changed' | 'undocumented' | 'missing' | 'deleted'>('all');
+  // sorted by clicking the column headers: 'path' is the default (folder order)
   const [sort, setSort] = useState('path');
+  const [reverse, setReverse] = useState(false);
+  const sortBy = (k: string) => {
+    if (sort !== k) { setSort(k); setReverse(false); }
+    else if (!reverse) setReverse(true);
+    else { setSort('path'); setReverse(false); }
+  };
   const [groupBy, setGroupByRaw] = useState<GroupBy>(() => (localStorage.getItem('pv.fileGroupBy') as GroupBy) || 'none');
   const setGroupBy = (g: GroupBy) => { setGroupByRaw(g); localStorage.setItem('pv.fileGroupBy', g); setClosedSecs([]); };
   const [closedSecs, setClosedSecs] = useState<string[]>([]);
@@ -136,9 +143,9 @@ export function FilesTab({ ctx }: { ctx: ProjectCtx }) {
 
   const dirs = useLoad(() => call<{ path: string; files: number }[]>('files.dirs', { projectId: pid }), [pid, ctx.scanTick]);
   const files = useLoad(() => call<VFile[]>('files.list', {
-    projectId: pid, query, kind: kind || null, dir: dir || null, sort, exts,
+    projectId: pid, query, kind: kind || null, dir: dir || null, sort, reverse, exts,
     state: show === 'missing' ? 'missing' : show === 'deleted' ? 'deleted' : null, changedOnly: show === 'changed', undocumented: show === 'undocumented', limit: 5000,
-  }), [pid, query, kind, dir, show, sort, ctx.scanTick, group, exts?.join(',')]);
+  }), [pid, query, kind, dir, show, sort, reverse, ctx.scanTick, group, exts?.join(',')]);
   const root = useMemo(() => buildTree(dirs.data || []), [dirs.data]);
   useEffect(() => {
     const id = pendingReveal.current;
@@ -271,7 +278,7 @@ export function FilesTab({ ctx }: { ctx: ProjectCtx }) {
       {importing && <ImportDialog projectId={pid} paths={importing} initialDir={dir} onClose={() => setImporting(null)} onDone={() => { ctx.scan(true); }} />}
       {!full && tree.handle}
       <div className="pane" style={{ width: listW.width, flex: 'none', borderRight: '1px solid var(--line)', display: full ? 'none' : 'flex', flexDirection: 'column' }}>
-        <div className="panehead" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6, background: 'var(--bg0)' }}>
+        <div className="panehead" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6, background: 'var(--bg0)', position: 'relative', zIndex: 5 }}>
           {(groups.data || []).length > 0 && (
             <div className="chips">
               <button className={cx('chip', group === 'all' && 'on')} onClick={() => setGroup('all')}>All files <span>{ctx.project.fileCount}</span></button>
@@ -280,18 +287,27 @@ export function FilesTab({ ctx }: { ctx: ProjectCtx }) {
           )}
           <div className="row">
             <div className="searchinput grow" style={{ width: 'auto' }}><LuSearch /><input className="input" placeholder="Search files…" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search files" /></div>
-            <Dropdown label="Filter" icon={<LuFilter />} badge={(show !== 'all' ? 1 : 0) + (kind ? 1 : 0) || undefined} align="right" sections={[
+            <Dropdown label="Filter" icon={<LuFilter />} badge={(show !== 'all' ? 1 : 0) + (kind ? 1 : 0) + (groupBy !== 'none' ? 1 : 0) || undefined} align="right" sections={[
               { title: 'Show', items: ([['all', 'All files'], ['changed', 'Changed since reviewed'], ['undocumented', 'Without notes'], ['missing', 'Missing from disk'], ['deleted', 'Deleted (restorable)']] as const).map(([k, l]) => ({ key: k, label: l, checked: show === k, onSelect: () => setShow(k) })) },
               ...(!(groups.data || []).length ? [{ title: 'Type', items: KINDS.map((k) => ({ key: k, label: k, checked: kind === k, onSelect: () => setKind(kind === k ? '' : k) })) }] : []),
-            ]} />
-            <Dropdown label={<>Sort: {FILE_SORTS.find((x) => x[0] === sort)?.[1]}{groupBy !== 'none' && <> · by {GROUP_BYS.find((x) => x[0] === groupBy)?.[1].toLowerCase()}</>}</>} align="right" width={190} sections={[
-              { title: 'Sort by', items: FILE_SORTS.map(([k, l]) => ({ key: k, label: l, checked: sort === k, onSelect: () => setSort(k) })) },
               { title: 'Group by', items: GROUP_BYS.map(([k, l]) => ({ key: 'g' + k, label: l, checked: groupBy === k, onSelect: () => setGroupBy(k) })) },
             ]} />
           </div>
           <div className="small dim">{files.data ? `${files.data.length}${files.data.length >= 5000 ? '+' : ''} ${files.data.length === 1 ? 'file' : 'files'}${dir ? ` in ${dir}/` : ''}${exts ? ' (filtered by type)' : ''}` : 'Loading…'}{multi.size > 1 && ` · ${multi.size} selected`}</div>
         </div>
         <div style={{ overflow: 'auto', flex: 1 }} tabIndex={0} onKeyDown={keyNav}>
+          {files.data && files.data.length > 0 && <div className="filehead" role="row">
+            <span />
+            {([['name', 'Name', 'left'], ['size', 'Size', 'right'], ['changed', 'Modified', 'right']] as const).map(([k, l, al]) => {
+              const on = sort === k;
+              return (
+                <button key={k} role="columnheader" aria-sort={on ? ((k === 'name') !== reverse ? 'ascending' : 'descending') : 'none'} className={cx('fh', on && 'on', al)}
+                  title={on ? (reverse ? 'Click to go back to folder order' : 'Click to reverse') : `Sort by ${l.toLowerCase()}`} onClick={() => sortBy(k)}>
+                  {l}{on && ((k === 'name') !== reverse ? <LuArrowUp size={12} /> : <LuArrowDown size={12} />)}
+                </button>
+              );
+            })}
+          </div>}
           {fileSections.map((sec) => <Fragment key={sec.key}>
             {sec.label && <button className="filesec" aria-expanded={!closedSecs.includes(sec.key)} onClick={() => setClosedSecs((c) => (c.includes(sec.key) ? c.filter((x) => x !== sec.key) : [...c, sec.key]))}>
               {closedSecs.includes(sec.key) ? <LuChevronRight /> : <LuChevronDown />}<span className={cx('grow', groupBy !== 'type' && 'mono')}>{sec.label}</span><span className="count">{sec.items.length}</span>

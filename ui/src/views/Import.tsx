@@ -37,6 +37,9 @@ export function ImportDialog({ projectId, paths, initialDir, onClose, onDone }: 
   const [op, setOp] = useState<Op>('copy');
   // why these files are coming in: goes on the Timeline entry (and each replaced file's history)
   const [why, setWhy] = useState('');
+  // a dropped .zip: import what's inside it (default), or the zip file itself
+  const hasZip = paths.some((p) => /\.zip$/i.test(p));
+  const [unzip, setUnzip] = useState(true);
   // "Update the project from this": a newer copy of the project (or some of its files)
   const [up, setUp] = useState<UpdatePreview | null>(null);
   const [removeMissing, setRemoveMissing] = useState(false);
@@ -71,8 +74,8 @@ export function ImportDialog({ projectId, paths, initialDir, onClose, onDone }: 
 
   useEffect(() => {
     setPv(null);
-    call<Preview>('files.importPreview', { projectId, paths, destDir: dir }).then(setPv, (e) => setErr(e.message));
-  }, [projectId, paths, dir]);
+    call<Preview>('files.importPreview', { projectId, paths, destDir: dir, unzip }).then(setPv, (e) => setErr(e.message));
+  }, [projectId, paths, dir, unzip]);
 
   const n = pv?.items.filter((i) => i.status === 'copy' || i.status === 'rename').length || 0;
   const useInPlace = async () => {
@@ -88,7 +91,7 @@ export function ImportDialog({ projectId, paths, initialDir, onClose, onDone }: 
     if (op === 'update') return runUpdate();
     if (op === 'inplace') return useInPlace();
     setBusy(true);
-    const r: any = await act(() => call('files.import', { projectId, paths, destDir: dir, operation: op, note: why }));
+    const r: any = await act(() => call('files.import', { projectId, paths, destDir: dir, operation: op, note: why, unzip }));
     setBusy(false);
     if (!r) return;
     onDone();
@@ -138,6 +141,10 @@ export function ImportDialog({ projectId, paths, initialDir, onClose, onDone }: 
               ? 'The project starts working on that folder directly — nothing is copied, and you edit the real files.'
               : <>This project already works directly on <span className="mono">{pv.root}</span>. Files outside it need to be copied or moved in.</>}</div></div></label>
         </div>
+        {hasZip && op !== 'inplace' && op !== 'update' && <label className="row small" style={{ gap: 6, marginTop: 10 }}>
+          <input type="checkbox" checked={unzip} onChange={(e) => setUnzip(e.target.checked)} />
+          <span><b>Unpack the zip</b> <span className="dim">and bring in the files inside it. Untick to keep the .zip as one file. The zip itself is never moved or changed.</span></span>
+        </label>}
         {op !== 'inplace' && <div className="field import-why">
           <label htmlFor="import-why">{op === 'update' ? 'Why are these files being replaced?' : 'Why are you adding these?'} <span className="dim">optional, shown in the Timeline</span></label>
           <input id="import-why" key={op} className="input" autoFocus value={why} maxLength={2000} onChange={(e) => setWhy(e.target.value)}
@@ -160,22 +167,24 @@ export function ImportDialog({ projectId, paths, initialDir, onClose, onDone }: 
           <div className="small">{up.strip ? <>Matched <span className="mono">{up.strip}/</span> to the project folder.</> : 'Matched to the project folder.'}{up.ignored ? <span className="dim"> {up.ignored} file(s) the project ignores were left out.</span> : null}</div>
           {up.changed + up.new === 0 && <div className="small dim" style={{ marginTop: 6 }}>Everything in the drop is already the same as the project.</div>}
           <div className="import-list">
-            {up.items.filter((i) => i.status !== 'same').map((i) => (
+            {up.items.filter((i) => i.status !== 'same').slice(0, LIMIT).map((i) => (
               <div key={i.path} className={cx('import-row', i.status === 'new' ? 'copy' : 'rename')}>
                 {i.status === 'new' ? <LuPlus /> : <LuRefreshCw />}<span className="mono grow">{i.path}</span><span className="small dim">{i.status === 'new' ? 'new: added' : 'changed: replaced'}</span>
               </div>
             ))}
+            <More n={up.items.filter((i) => i.status !== 'same').length} />
             {up.same > 0 && <button className="btn ghost sm" onClick={() => setShowSame(!showSame)}>{showSame ? 'Hide' : 'Show'} {up.same} unchanged</button>}
-            {showSame && up.items.filter((i) => i.status === 'same').map((i) => <div key={i.path} className="import-row skip"><LuCircleSlash /><span className="mono grow">{i.path}</span><span className="small dim">same: untouched</span></div>)}
+            {showSame && up.items.filter((i) => i.status === 'same').slice(0, LIMIT).map((i) => <div key={i.path} className="import-row skip"><LuCircleSlash /><span className="mono grow">{i.path}</span><span className="small dim">same: untouched</span></div>)}
+            {showSame && <More n={up.same} />}
           </div>
           {up.notInDrop.length > 0 && <div className="update-missing">
             <label className="row small" style={{ gap: 6 }}><input type="checkbox" checked={removeMissing} onChange={(e) => setRemoveMissing(e.target.checked)} />
               <span>Also remove the <b>{up.notInDrop.length}</b> project file{up.notInDrop.length === 1 ? '' : 's'} that aren't in it <span className="dim">(to the Recycle Bin, with a copy kept). Leave this off if the download is only part of the project.</span></span></label>
-            {removeMissing && <div className="import-list">{up.notInDrop.map((p) => <div key={p} className="import-row error"><LuTriangleAlert /><span className="mono grow">{p}</span><span className="small dim">removed</span></div>)}</div>}
+            {removeMissing && <div className="import-list">{up.notInDrop.slice(0, LIMIT).map((p) => <div key={p} className="import-row error"><LuTriangleAlert /><span className="mono grow">{p}</span><span className="small dim">removed</span></div>)}</div>}
           </div>}
         </div>}
         {op !== 'inplace' && op !== 'update' && <div className="import-list">
-          {pv.items.map((it, i) => (
+          {pv.items.slice(0, LIMIT).map((it, i) => (
             <div key={i} className={cx('import-row', it.status)}>
               {it.status === 'copy' ? <LuCircleCheck /> : it.status === 'rename' ? <LuPencilLine /> : it.status === 'skip' ? <LuCircleSlash /> : <LuTriangleAlert />}
               <div className="grow" style={{ minWidth: 0 }}>
@@ -185,8 +194,15 @@ export function ImportDialog({ projectId, paths, initialDir, onClose, onDone }: 
               <span className="badge">{{ copy: op, rename: 'renamed', skip: 'skipped', error: 'error' }[it.status]}</span>
             </div>
           ))}
+          <More n={pv.items.length} />
         </div>}
       </>}
     </Modal>
   );
+}
+
+/** Lists show the first rows only: drawing thousands of them freezes the window. */
+const LIMIT = 300;
+function More({ n }: { n: number }) {
+  return n > LIMIT ? <div className="small dim" style={{ padding: '6px 8px' }}>+ {(n - LIMIT).toLocaleString()} more (not listed)</div> : null;
 }

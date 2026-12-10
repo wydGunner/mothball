@@ -11,6 +11,7 @@ import { SearchView } from './views/Search';
 import { SettingsView } from './views/Settings';
 import { DriveWarning } from './views/BackupDrive';
 import { NewTabButton } from './components/TabMenus';
+import { BusyCard } from './components/BusyCard';
 import { confirmDiscardProject, unsavedNames } from './unsaved';
 import { CommandPalette } from './views/Palette';
 import { cx } from './format';
@@ -335,6 +336,6 @@ window.addEventListener('unhandledrejection', (e) => {
 installPointerDnd();
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <ToastProvider><ConfirmProvider><PromptProvider><ContextMenuProvider><FileDialogsProvider><App /><TooltipLayer /></FileDialogsProvider></ContextMenuProvider></PromptProvider></ConfirmProvider></ToastProvider>
+    <ToastProvider><ConfirmProvider><PromptProvider><ContextMenuProvider><FileDialogsProvider><App /><TooltipLayer /><BusyCard /></FileDialogsProvider></ContextMenuProvider></PromptProvider></ConfirmProvider></ToastProvider>
   </StrictMode>,
 );

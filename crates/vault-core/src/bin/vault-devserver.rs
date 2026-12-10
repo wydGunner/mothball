@@ -48,6 +48,11 @@ fn handle(mut s: TcpStream, vault: &Mutex<Vault>, ui: &Path) {
         if r.read_exact(&mut body).is_err() {
             return respond(&mut s, "400 Bad Request", "text/plain", b"short body");
         }
+        // progress of a long operation: answered without waiting for the vault
+        if cmd == "progress" {
+            let out = format!("{{\"ok\":true,\"data\":{}}}", vault_core::progress::get().to_string());
+            return respond(&mut s, "200 OK", "application/json", out.as_bytes());
+        }
         let dbg = std::env::var_os("PV_WATCH_DEBUG").is_some();
         let t0 = std::time::Instant::now();
         let out = {

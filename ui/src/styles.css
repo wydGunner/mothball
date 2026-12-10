@@ -178,7 +178,7 @@ table.list tr.sel td { background: var(--accent-bg); }
 .tnode .count { margin-left: auto; color: var(--fg3); font-size: 11px; }
 .tnode svg { flex: none; }
 
-.filerow { display: grid; grid-template-columns: 20px minmax(0, 1fr) 80px 90px; gap: 8px; align-items: center; padding: 4px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.filerow, .filehead { display: grid; grid-template-columns: 20px minmax(0, 1fr) 80px 72px; gap: 8px; align-items: center; padding: 4px 12px; border-bottom: 1px solid var(--line); cursor: pointer; }
 .filerow:hover { background: var(--bg1); }
 .filerow.sel { background: var(--accent-bg); }
 .filerow .fname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -970,3 +970,16 @@ button.ov2-card:focus-visible { outline: 2px solid var(--accent); outline-offset
 .import-why { margin: 12px 0 4px; }
 .import-why label { display: flex; gap: 8px; align-items: baseline; }
 .import-why .input { width: 100%; }
+
+/* file list column headers: click to sort */
+.filehead { position: sticky; top: 0; z-index: 2; background: var(--bg0); padding: 0 12px; border-bottom: 1px solid var(--line); }
+.filehead .fh { display: flex; align-items: center; gap: 4px; height: 26px; padding: 0; border: 0; background: none; color: var(--fg3); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; cursor: pointer; }
+.filehead .fh.right { justify-content: flex-end; }
+.filehead .fh:hover { color: var(--fg1); }
+.filehead .fh.on { color: var(--accent-text); }
+
+/* "Mothball is busy" card: a request running longer than a second */
+.busycard { position: fixed; left: 16px; bottom: 16px; z-index: 300; width: 300px; display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; background: var(--bg2); border: 1px solid var(--line2); border-radius: 10px; box-shadow: 0 16px 40px #000c; animation: pvtip .15s; }
+.busycard > svg { color: var(--accent); margin-top: 2px; flex: none; }
+.progress > div.indet { width: 30%; animation: pvindet 1.2s ease-in-out infinite; }
+@keyframes pvindet { from { transform: translateX(-100%); } to { transform: translateX(340%); } }

@@ -126,7 +126,9 @@ pub fn copy_tree_verified(src: &Path, dest: &Path, ignore: &Ignore) -> Result<(i
     }
     std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     let mut bytes = 0i64;
+    let _p = crate::progress::begin("Copying files", w.files.len() as i64);
     for (rel, seen) in &w.files {
+        crate::progress::tick();
         let res = (|| -> Result<(), String> {
             let from = safe_join(src, rel)?;
             let to = safe_join(dest, rel)?;

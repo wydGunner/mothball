@@ -1421,7 +1421,7 @@ await step('Files: group the list by folder', async () => {
   await page.getByRole('button', { name: 'Dashboard' }).click();
   await page.locator('.pcard').filter({ hasText: 'OMEN v2' }).click();
   await page.getByRole('tab', { name: /Files/ }).click();
-  await page.getByRole('button', { name: /^Sort:/ }).click();
+  await page.getByRole('button', { name: /^Filter/ }).click();
   await page.locator('.dd-item').filter({ hasText: 'Folder' }).click();
   await page.keyboard.press('Escape');
   const sec = page.locator('.filesec').filter({ hasText: 'scripts/mp/' });
@@ -1430,10 +1430,36 @@ await step('Files: group the list by folder', async () => {
   if (shots) await page.screenshot({ path: join(shots, 'x-files-grouped.png') });
   await sec.click(); // collapse
   await page.locator('.filerow').filter({ hasText: '_util.gsc' }).waitFor({ state: 'detached' });
-  await page.getByRole('button', { name: /^Sort:/ }).click();
+  await page.getByRole('button', { name: /^Filter/ }).click();
   await page.locator('.dd-item').filter({ hasText: 'No grouping' }).click();
   await page.keyboard.press('Escape');
   await page.locator('.filesec').first().waitFor({ state: 'detached' });
+});
+
+await step('Files: column headers sort the list', async () => {
+  const names = () => page.locator('.filerow:visible .fname').evaluateAll((els) => els.map((e) => e.textContent.trim().split(/\s/)[0]));
+  const sizes = () => page.locator('.filerow:visible').evaluateAll((els) => els.map((e) => e.children[2].textContent));
+  const head = (n) => page.locator('.filehead .fh').filter({ hasText: n });
+  const toBytes = (t) => { const [n, u] = t.split(' '); return Number(n) * 1024 ** ['B', 'KB', 'MB', 'GB'].indexOf(u); };
+  await head('Size').click();
+  await page.locator('.filehead .fh.on').filter({ hasText: 'Size' }).waitFor();
+  await page.waitForTimeout(300);
+  let s = (await sizes()).map(toBytes);
+  if (s.some((x, i) => i && x > s[i - 1])) throw new Error('Size is not biggest first: ' + s.join(','));
+  await head('Size').click(); // reversed
+  await page.waitForFunction(() => document.querySelector('.filehead .fh.on')?.getAttribute('aria-sort') === 'ascending');
+  await page.waitForTimeout(300);
+  s = (await sizes()).map(toBytes);
+  if (s.some((x, i) => i && x < s[i - 1])) throw new Error('Size is not smallest first after a second click');
+  await head('Size').click(); // back to folder order
+  await page.locator('.filehead .fh.on').waitFor({ state: 'detached' });
+  await head('Name').click();
+  await page.waitForTimeout(300);
+  const n = await names();
+  if (n.join('|') !== [...n].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' })).join('|')) throw new Error('Name is not A to Z: ' + n.join(','));
+  if (!/^(just now|\d+[mhd] ago|\d)/.test(await page.locator('.filerow:visible').first().evaluate((e) => e.children[3].textContent))) throw new Error('dates should read like 4d ago');
+  if (shots) await page.screenshot({ path: join(shots, 'x-files-headers.png') });
+  await head('Name').click(); await head('Name').click();
 });
 
 await step('Tooltips', async () => {

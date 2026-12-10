@@ -7,13 +7,37 @@ export const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in
 
 export class VaultError extends Error {}
 
+// ---- requests in flight (for the "Mothball is busy" card)
+
+const inFlight = new Map<number, number>(); // id -> started at
+let nextId = 0;
+/** When the oldest request still running started, or null if none is. */
+export function busySince(): number | null {
+  let min: number | null = null;
+  for (const t of inFlight.values()) if (min === null || t < min) min = t;
+  return min;
+}
+
+/** What a long operation is doing ({label, done, total}); answered without waiting for it. */
+export async function progress(): Promise<{ label: string; done: number; total: number }> {
+  if (isTauri) return JSON.parse(await invoke<string>('vault_progress'));
+  const r = await fetch('/api/progress', { method: 'POST', body: '{}' });
+  return (await r.json()).data;
+}
+
 export async function call<T = any>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   let raw: string;
-  if (isTauri) {
-    raw = await invoke<string>('vault_call', { cmd, args: JSON.stringify(args) });
-  } else {
-    const r = await fetch('/api/' + cmd, { method: 'POST', body: JSON.stringify(args) });
-    raw = await r.text();
+  const id = nextId++;
+  inFlight.set(id, Date.now());
+  try {
+    if (isTauri) {
+      raw = await invoke<string>('vault_call', { cmd, args: JSON.stringify(args) });
+    } else {
+      const r = await fetch('/api/' + cmd, { method: 'POST', body: JSON.stringify(args) });
+      raw = await r.text();
+    }
+  } finally {
+    inFlight.delete(id);
   }
   const env = JSON.parse(raw);
   if (!env.ok) throw new VaultError(env.error);
