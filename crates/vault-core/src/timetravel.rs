@@ -197,27 +197,8 @@ pub fn go(v: &Vault, pid: &str, entry: &str) -> DbResult<Json> {
         })
         .unwrap_or_default();
     let (mut changed, mut removed) = (0i64, 0i64);
-    let mut unavailable = Vec::new();
-    let mut errors = Vec::new();
-    let _p = crate::progress::begin("Going back in time", then.len() as i64);
-    for x in &then {
-        crate::progress::tick();
-        match &x.sha {
-            Some(sha) if versions::object_path(v, sha).map(|p| p.is_file()).unwrap_or(false) || now_files.get(&x.rel) == Some(sha) => {
-                let before = safe_join(&root, &x.rel).ok().and_then(|p| sha256_file(&p).ok());
-                match put(v, &root, &x.rel, sha) {
-                    Ok(()) => {
-                        if before.as_deref() != Some(sha.as_str()) {
-                            changed += 1;
-                        }
-                        written.insert(x.rel.clone(), sha.clone());
-                    }
-                    Err(e) => errors.push(Json::from(format!("{}: {e}", x.rel))),
-                }
-            }
-            _ => unavailable.push(Json::from(x.rel.as_str())),
-        }
-    }
+    // removals first, then writes: on Windows "a.GSC" and "a.gsc" are one
+    // file, so a removal after the writes could delete what was just put back.
     // files that didn't exist then: out of the way (their content is in "now"),
     // plus anything an earlier jump wrote that this point doesn't have
     let present: Vec<String> = v.db.query("SELECT rel_path FROM files WHERE project_id=? AND state='present'", p![pid])?.iter().map(|r| r.s("rel_path")).collect();
@@ -237,6 +218,27 @@ pub fn go(v: &Vault, pid: &str, entry: &str) -> DbResult<Json> {
                 removed += 1;
                 written.remove(&rel);
             }
+        }
+    }
+    let mut unavailable = Vec::new();
+    let mut errors = Vec::new();
+    let _p = crate::progress::begin("Going back in time", then.len() as i64);
+    for x in &then {
+        crate::progress::tick();
+        match &x.sha {
+            Some(sha) if versions::object_path(v, sha).map(|p| p.is_file()).unwrap_or(false) || now_files.get(&x.rel) == Some(sha) => {
+                let before = safe_join(&root, &x.rel).ok().and_then(|p| sha256_file(&p).ok());
+                match put(v, &root, &x.rel, sha) {
+                    Ok(()) => {
+                        if before.as_deref() != Some(sha.as_str()) {
+                            changed += 1;
+                        }
+                        written.insert(x.rel.clone(), sha.clone());
+                    }
+                    Err(e) => errors.push(Json::from(format!("{}: {e}", x.rel))),
+                }
+            }
+            _ => unavailable.push(Json::from(x.rel.as_str())),
         }
     }
     let label = label_of(v, entry);
@@ -319,15 +321,7 @@ pub fn back(v: &Vault, pid: &str) -> DbResult<Json> {
     let now_files: Vec<(String, String)> = v.db.query("SELECT rel_path, sha256 FROM snapshot_files WHERE snapshot_id=?", p![sid.as_str()])?.iter().map(|r| (r.s("rel_path"), r.s("sha256"))).collect();
     let kept = keep_edits(v, pid, &root, &st, &now_files)?;
     let in_now: HashSet<&str> = now_files.iter().map(|x| x.0.as_str()).collect();
-    let mut errors = Vec::new();
-    let _p = crate::progress::begin("Going back to now", now_files.len() as i64);
-    for (rel, sha) in &now_files {
-        crate::progress::tick();
-        if let Err(e) = put(v, &root, rel, sha) {
-            errors.push(Json::from(format!("{rel}: {e}")));
-        }
-    }
-    // files a jump put back that aren't part of now (their edits were saved above)
+    // removals first (see go): files a jump put back that aren't part of now (their edits were saved above)
     if let Some(Json::Obj(w)) = st.get("written") {
         for (rel, _) in w {
             if !in_now.contains(rel.as_str()) {
@@ -335,6 +329,14 @@ pub fn back(v: &Vault, pid: &str) -> DbResult<Json> {
                     let _ = std::fs::remove_file(path);
                 }
             }
+        }
+    }
+    let mut errors = Vec::new();
+    let _p = crate::progress::begin("Going back to now", now_files.len() as i64);
+    for (rel, sha) in &now_files {
+        crate::progress::tick();
+        if let Err(e) = put(v, &root, rel, sha) {
+            errors.push(Json::from(format!("{rel}: {e}")));
         }
     }
     if !errors.is_empty() {
