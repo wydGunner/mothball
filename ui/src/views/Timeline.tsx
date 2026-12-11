@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { LuChevronRight, LuPlus, LuTrash2, LuUndo2 } from 'react-icons/lu';
+import { LuChevronRight, LuHistory, LuPlus, LuTrash2, LuUndo2 } from 'react-icons/lu';
 import { call } from '../ipc';
+import { POINT_KINDS, useGoBack, useTimeTravel } from './TimeTravel';
 import { Empty, Modal, useAction, useConfirm, useLoad, useToast } from '../components/common';
 import { bytes, cx, day } from '../format';
 import type { ProjectCtx } from './Project';
@@ -63,6 +64,8 @@ const expandable = (e: Entry) => !!(e.data && ((e.data.changes && e.data.changes
 
 export function TimelineTab({ ctx }: { ctx: ProjectCtx }) {
   const pid = ctx.project.id;
+  const tt = useTimeTravel(pid);
+  const goBack = useGoBack(pid);
   const [limit, setLimit] = useState(150);
   const tl = useLoad(() => call<Entry[]>('timeline.list', { projectId: pid, limit }), [pid, limit, ctx.scanTick]);
   const [summary, setSummary] = useState('');
@@ -120,7 +123,7 @@ export function TimelineTab({ ctx }: { ctx: ProjectCtx }) {
           <div key={d}>
             <div className="tlday">{d}</div>
             {items.map((e) => (
-              <div key={e.id} className={`tlitem why-host ${e.manual ? 'manual' : e.kind}`} title={e.note ? `Why: ${e.note}` : undefined}>
+              <div key={e.id} className={cx('tlitem why-host', e.manual ? 'manual' : e.kind, tt.entryId === e.id && 'viewing')} title={e.note ? `Why: ${e.note}` : undefined}>
                 <span className="time">{new Date(e.at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}</span>
                 <div className="grow" style={{ minWidth: 0 }}>
                   <WhyNote note={e.note} onSave={async (n) => { await call('timeline.setNote', { id: e.id, note: n }); tl.reload(); }}
@@ -150,6 +153,9 @@ export function TimelineTab({ ctx }: { ctx: ProjectCtx }) {
                   if (!b) return null;
                   return b.undoneAt ? <span className="small dim">undone</span> : <button className="btn ghost sm" onClick={() => undoImport(b.id)}><LuUndo2 /> Undo import…</button>;
                 })()}
+                {POINT_KINDS.includes(e.kind) && !e.manual && (tt.entryId === e.id
+                  ? <span className="chip on tl-viewing">viewing</span>
+                  : <button className="btn ghost sm tl-goback" title="Put the project folder back to how it was right after this. Back to now returns exactly." onClick={() => goBack(e.id, e.at)}><LuHistory size={13} /> Go back to here</button>)}
                 {e.manual && <button className="btn ghost sm icon" title="Delete journal entry" onClick={async () => { await act(() => call('timeline.deleteJournal', { id: e.id })); tl.reload(); }}><LuTrash2 /></button>}
               </div>
             ))}

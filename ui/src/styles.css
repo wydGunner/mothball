@@ -243,7 +243,7 @@ table.list tr.sel td { background: var(--accent-bg); }
 
 .tl { position: relative; padding-left: 22px; }
 .tl::before { content: ''; position: absolute; left: 7px; top: 6px; bottom: 6px; width: 2px; background: var(--line); }
-.tlday { color: var(--fg2); font-size: 12px; margin: 16px 0 6px -22px; font-weight: 600; }
+.tlday { position: relative; z-index: 1; background: var(--bg0); color: var(--fg2); font-size: 12px; margin: 16px 0 6px -22px; padding: 3px 0; font-weight: 600; }
 .tlitem { position: relative; padding: 5px 0; display: flex; gap: 10px; align-items: baseline; }
 .tlitem::before { content: ''; position: absolute; left: -19px; top: 11px; width: 8px; height: 8px; border-radius: 50%; background: var(--bg4); border: 2px solid var(--bg0); }
 .tlitem.manual::before { background: var(--accent); } .tlitem.task-done::before { background: var(--accent); } .tlitem.milestone::before { background: var(--accent3); } .tlitem.files::before, .tlitem.git::before { background: var(--accent2); } .tlitem.deploy::before { background: var(--accent); }
@@ -983,3 +983,14 @@ button.ov2-card:focus-visible { outline: 2px solid var(--accent); outline-offset
 .busycard > svg { color: var(--accent); margin-top: 2px; flex: none; }
 .progress > div.indet { width: 30%; animation: pvindet 1.2s ease-in-out infinite; }
 @keyframes pvindet { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+
+/* going back in time */
+.tl-goback { opacity: 0; flex: none; }
+.tlitem:hover .tl-goback, .tl-goback:focus-visible { opacity: 1; }
+.tl-viewing { flex: none; }
+.tlitem.viewing { background: var(--accent-bg); border-radius: 6px; margin-left: -6px; padding-left: 6px; }
+.tlitem.viewing::before { background: var(--accent); left: -13px; }
+.ttbar { display: flex; align-items: center; gap: 12px; padding: 8px 16px; background: color-mix(in srgb, var(--accent) 12%, var(--bg1)); border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
+.ttbar-ic { color: var(--accent); flex: none; }
+.ttbar-t { display: flex; gap: 6px; min-width: 0; white-space: nowrap; }
+.ttbar .seg button { display: inline-flex; align-items: center; gap: 4px; }

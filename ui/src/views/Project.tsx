@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactElement } from 'rea
 import { LuLayoutDashboard, LuFiles, LuNotebookPen, LuListTodo, LuHistory, LuGitBranch, LuRefreshCw, LuTriangleAlert, LuStar, LuChevronDown, LuChevronRight, LuCircleCheck, LuShieldCheck } from 'react-icons/lu';
 import { call, pickFolder, onFileDrop, type Project, type ScanReport } from '../ipc';
 import { PathMenu } from '../components/TabMenus';
+import { TimeTravelBar } from './TimeTravel';
 import { Empty, ProjectIcon, StatusPill, useAction, useToast, useConfirm } from '../components/common';
 import { ago, cx } from '../format';
 import { FirstTips } from './Welcome';
@@ -193,6 +194,7 @@ export function ProjectView({ nav, id, tab: initialTab, focus: initialFocus, act
           </button>
         ))}
       </div>
+      <TimeTravelBar pid={id} onChange={() => { reload(); setScanTick((t) => t + 1); }} />
       <FirstTips />
       <div style={{ flex: 1, minHeight: 0, overflow: tab === 'files' || tab === 'notes' ? 'hidden' : 'auto' }}>
         {tab === 'overview' && <Overview ctx={ctx} />}

@@ -303,6 +303,10 @@ fn file_name_of(rel: &str) -> String {
 }
 
 pub fn scan(v: &Vault, project_id: &str) -> DbResult<ScanReport> {
+    // viewing the past: the folder holds old files on purpose; record nothing
+    if crate::timetravel::active(v, project_id) {
+        return Ok(ScanReport::default());
+    }
     let pr = v.db.one("SELECT root_path, ignore_globs FROM projects WHERE id=?", p![project_id])?.ok_or("Project not found")?;
     let root = PathBuf::from(pr.s("root_path"));
     if !root.is_dir() {

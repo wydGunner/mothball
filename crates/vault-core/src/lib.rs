@@ -13,6 +13,7 @@ pub mod deps;
 pub mod diff;
 pub mod drive;
 pub mod progress;
+pub mod timetravel;
 pub mod files;
 pub mod git;
 pub mod json;

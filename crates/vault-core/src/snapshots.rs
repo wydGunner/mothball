@@ -17,6 +17,15 @@ pub fn create(v: &Vault, project_id: &str, name: &str, description: &str, max_fi
 
 /// A snapshot that deletes itself at `expires_at` (ms, UTC) unless kept.
 pub fn create_expiring(v: &Vault, project_id: &str, name: &str, description: &str, max_file_mb: f64, expires_at: Option<i64>) -> DbResult<Json> {
+    create_impl(v, project_id, name, description, max_file_mb, expires_at, true)
+}
+
+/// A snapshot for Mothball's own use (going back in time): no Timeline entry.
+pub fn create_quiet(v: &Vault, project_id: &str, name: &str, description: &str, max_file_mb: f64) -> DbResult<Json> {
+    create_impl(v, project_id, name, description, max_file_mb, None, false)
+}
+
+fn create_impl(v: &Vault, project_id: &str, name: &str, description: &str, max_file_mb: f64, expires_at: Option<i64>, log: bool) -> DbResult<Json> {
     if let Some(t) = expires_at {
         if t <= now_ms() {
             return Err("The time a temporary snapshot deletes itself has to be in the future".into());
@@ -73,7 +82,9 @@ pub fn create_expiring(v: &Vault, project_id: &str, name: &str, description: &st
         Some(t) => format!(", deletes itself {}", crate::util::iso_utc(t)),
         None => String::new(),
     };
-    timeline::add(v, project_id, "snapshot", &format!("Snapshot created: {name}"), &format!("{} files, {} skipped{when}", included.len(), skipped.len()), None, false)?;
+    if log {
+        timeline::add(v, project_id, "snapshot", &format!("Snapshot created: {name}"), &format!("{} files, {} skipped{when}", included.len(), skipped.len()), None, false)?;
+    }
     get(v, &id)
 }
 

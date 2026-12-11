@@ -1375,6 +1375,46 @@ await step('Notes: plain-text notes read well; Markdown notes unchanged', async 
   if (shots) await page.screenshot({ path: join(shots, 'x-note-plaintext.png') });
 });
 
+await step('Timeline: go back to an earlier point, flip, back to now', async () => {
+  const d = join(tmp, 'Gunsmith'); mkdirSync(d);
+  writeFileSync(join(d, 'app.js'), 'v1');
+  const pid = (await api('projects.create', { name: 'Gunsmith', category: 'software', linkPath: d })).data.id;
+  await api('files.scan', { projectId: pid });
+  await new Promise((r) => setTimeout(r, 2200));
+  writeFileSync(join(d, 'app.js'), 'v2 middle'); writeFileSync(join(d, 'extra.js'), 'later');
+  await api('files.scan', { projectId: pid });
+  await new Promise((r) => setTimeout(r, 2200));
+  writeFileSync(join(d, 'app.js'), 'v3 now!');
+  await api('files.scan', { projectId: pid });
+  await page.evaluate(() => location.reload());
+  await page.locator('.sidebar .navitem').filter({ hasText: 'Gunsmith' }).first().click();
+  await page.getByRole('tab', { name: /Timeline/ }).click();
+  const first = page.locator('.tlitem').filter({ hasText: 'Indexed' }).first();
+  await first.hover();
+  await first.getByRole('button', { name: /Go back to here/ }).click();
+  const bar = page.locator('.ttbar');
+  await bar.getByText('Viewing').waitFor();
+  if (readFileSync(join(d, 'app.js'), 'utf8') !== 'v1' || existsSync(join(d, 'extra.js'))) throw new Error('folder is not as it was at the first point');
+  await page.locator('.tlitem.viewing').filter({ hasText: 'Indexed' }).waitFor();
+  if (shots) await page.screenshot({ path: join(shots, 'x-timetravel.png') });
+  // flip forward to the middle point
+  await bar.getByRole('button', { name: /Newer/ }).click();
+  await page.waitForFunction(() => document.querySelector('.tlitem.viewing')?.textContent.includes('File changes'));
+  if (readFileSync(join(d, 'app.js'), 'utf8') !== 'v2 middle' || !existsSync(join(d, 'extra.js'))) throw new Error('Newer did not flip to the middle point');
+  // actions that would change history wait until back to now
+  const fid = (await api('files.list', { projectId: pid })).data.find((f) => f.path === 'app.js').id;
+  const blocked = await api('versions.save', { fileId: fid, note: 'x' });
+  if (blocked.ok !== false || !/Back to now/.test(blocked.error)) throw new Error('save was not refused while viewing the past');
+  await bar.getByRole('button', { name: /Back to now/ }).click();
+  await bar.waitFor({ state: 'detached' });
+  if (readFileSync(join(d, 'app.js'), 'utf8') !== 'v3 now!') throw new Error('Back to now did not restore the current files');
+  await toastGone();
+  // leave the other tests' Recent list as it was
+  while (await page.locator('.ptab').count()) await page.locator('.ptab .ptab-x').first().click();
+  await api('projects.remove', { id: pid });
+  await page.evaluate(() => location.reload());
+});
+
 await step('GSC: functions list, go to definition, function search', async () => {
   writeFileSync(join(omen, 'scripts/mp/_hud.gsc'), '#include scripts\\mp\\_util;\n\ninit()\n{\n    level thread scripts\\mp\\_util::util();\n}\n');
   await page.getByRole('button', { name: 'Dashboard' }).click();

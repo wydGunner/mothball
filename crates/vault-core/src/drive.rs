@@ -417,7 +417,9 @@ fn prepare(v: &Vault, dest: &Path) -> DbResult<Plan> {
             .into_iter()
             .map(|f| PlanFile { rel: f.s("rel_path"), sha: f.os("sha256"), size: f.i("size"), mtime: f.i("mtime") })
             .collect();
-        list.push(PlanProject { id: pr.s("id"), name: pr.s("name"), root: PathBuf::from(pr.s("root_path")), files });
+        // viewing the past: the folder holds old files, so keep the previous backup of it
+        let root = if crate::timetravel::active(v, &pr.s("id")) { PathBuf::new() } else { PathBuf::from(pr.s("root_path")) };
+        list.push(PlanProject { id: pr.s("id"), name: pr.s("name"), root, files });
     }
     let keep = settings(v)?.get("keep").and_then(|x| x.as_i64()).unwrap_or(30).max(1) as usize;
     Ok(Plan {

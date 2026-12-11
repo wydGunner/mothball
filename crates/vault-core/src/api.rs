@@ -20,6 +20,13 @@ fn strs(a: &Json, k: &str) -> Vec<String> {
 
 pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
     let ok = || Ok(Json::obj().with("ok", true));
+    if crate::timetravel::blocks(cmd) {
+        if let Some(pid) = project_of(v, a) {
+            if crate::timetravel::active(v, &pid) {
+                return Err("This project is showing an earlier version. Click Back to now first (or Keep this version).".into());
+            }
+        }
+    }
     match cmd {
         "app.info" => Ok(Json::obj()
             .with("version", crate::APP_VERSION)
@@ -281,6 +288,10 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         }
         "timeline.undoPlan" => crate::undo::plan(v, &s(a, "id")?),
         "timeline.undo" => crate::undo::apply(v, &s(a, "id")?),
+        "timeTravel.go" => crate::timetravel::go(v, &s(a, "projectId")?, &s(a, "entryId")?),
+        "timeTravel.status" => crate::timetravel::status(v, &s(a, "projectId")?),
+        "timeTravel.back" => crate::timetravel::back(v, &s(a, "projectId")?),
+        "timeTravel.keep" => crate::timetravel::keep(v, &s(a, "projectId")?),
         "timeline.setNote" => timeline::set_note(v, &s(a, "id")?, &os(a, "note").unwrap_or_default()),
         "files.reviewWithNote" => files::review_with_note(v, &s(a, "id")?, &os(a, "note").unwrap_or_default()),
         "files.setEventNote" => files::set_event_note(v, &s(a, "id")?, &os(a, "note").unwrap_or_default()),
@@ -379,4 +390,22 @@ pub fn call(v: &Vault, cmd: &str, args_json: &str) -> String {
 
 fn is_zip(p: &std::path::Path) -> bool {
     p.is_file() && p.extension().map(|e| e.eq_ignore_ascii_case("zip")).unwrap_or(false)
+}
+
+/// The project a command is about, from whichever id it was given.
+fn project_of(v: &Vault, a: &Json) -> Option<String> {
+    if let Some(p) = a.str_of("projectId") {
+        return Some(p);
+    }
+    let one = |q: &str, id: String| v.db.one(q, crate::p![id]).ok().flatten().map(|r| r.s("project_id"));
+    if let Some(f) = a.str_of("fileId") {
+        return one("SELECT project_id FROM files WHERE id=?", f);
+    }
+    if let Some(ver) = a.str_of("versionId") {
+        return one("SELECT project_id FROM file_versions WHERE id=?", ver);
+    }
+    if let Some(id) = a.str_of("id") {
+        return one("SELECT project_id FROM snapshots WHERE id=?", id.clone()).or_else(|| one("SELECT project_id FROM projects WHERE id=?", id.clone()).map(|_| id));
+    }
+    a.get("fileIds").and_then(|x| x.as_arr()).and_then(|ids| ids.first()).and_then(|f| f.as_str()).and_then(|f| one("SELECT project_id FROM files WHERE id=?", f.to_string()))
 }

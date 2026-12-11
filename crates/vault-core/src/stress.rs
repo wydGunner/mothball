@@ -678,6 +678,68 @@ impl World {
         self.scan()
     }
 
+    /// Going back in time: jump to random Timeline points, flip, maybe edit
+    /// while in the past, check that writing actions are refused, then Back
+    /// to now must leave every file exactly as it was.
+    fn op_time_travel(&mut self) -> R<()> {
+        self.scan()?;
+        let tl = call(self.v(), "timeline.list", Json::obj().with("projectId", self.pid.as_str()).with("limit", 80))?;
+        let kinds = ["files", "import", "snapshot", "version", "backup", "project"];
+        let pts: Vec<String> = tl.as_arr().cloned().unwrap_or_default().iter().filter(|e| kinds.contains(&e.str_of("kind").unwrap_or_default().as_str())).filter_map(|e| e.str_of("id")).collect();
+        if pts.len() < 2 {
+            return Ok(());
+        }
+        let before = self.truth.clone();
+        let pick = pts[self.rng.below(pts.len())].clone();
+        if call(self.v(), "timeTravel.go", Json::obj().with("projectId", self.pid.as_str()).with("entryId", pick.as_str())).is_err() {
+            return Ok(()); // not a point with files yet
+        }
+        if self.rng.chance(50) {
+            let st = call(self.v(), "timeTravel.status", Json::obj().with("projectId", self.pid.as_str()))?;
+            let other = if self.rng.chance(50) { st.get("older") } else { st.get("newer") };
+            if let Some(id) = other.and_then(|o| o.str_of("id")) {
+                call(self.v(), "timeTravel.go", Json::obj().with("projectId", self.pid.as_str()).with("entryId", id.as_str()))?;
+            }
+        }
+        if self.rng.chance(40) {
+            // an edit made while viewing the past (kept in history, not in now)
+            let keys: Vec<String> = before.keys().cloned().collect();
+            if !keys.is_empty() {
+                let k = &keys[self.rng.below(keys.len())];
+                let p = self.abs(k);
+                if let Some(d) = p.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                let _ = std::fs::write(&p, format!("edited in the past {}", self.rng.below(1_000_000)));
+            }
+        }
+        if self.rng.chance(30) {
+            if let Some(f) = self.v().db.one("SELECT id FROM files WHERE project_id=? AND state='present' LIMIT 1", crate::p![self.pid.as_str()]).ok().flatten() {
+                match call(self.v(), "versions.save", Json::obj().with("fileId", f.s("id")).with("note", "x")) {
+                    Err(e) if e.contains("Back to now") => self.checks += 1,
+                    other => return Err(format!("a save was not refused while viewing the past: {other:?}")),
+                }
+            }
+        }
+        let b = call(self.v(), "timeTravel.back", Json::obj().with("projectId", self.pid.as_str()))?;
+        if b.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+            return Err(format!("Back to now failed: {}", b.to_string()));
+        }
+        for (k, bytes) in &before {
+            let got = std::fs::read(self.abs(k)).map_err(|e| format!("after Back to now, {k} is missing: {e}"))?;
+            if &got != bytes {
+                return Err(format!("after Back to now, {k} has the wrong content"));
+            }
+        }
+        let rep = crate::files::scan(self.v(), &self.pid)?;
+        if rep.modified + rep.added + rep.missing > 0 {
+            return Err(format!("Back to now left differences: {} changed, {} added, {} missing", rep.modified, rep.added, rep.missing));
+        }
+        self.checks += before.len();
+        self.bump("time travel + back to now");
+        Ok(())
+    }
+
     fn op_prune(&mut self) -> R<()> {
         let keep = 1 + self.rng.below(3) as i64;
         call(self.v(), "versions.prune", Json::obj().with("projectId", self.pid.as_str()).with("keep", keep))?;
@@ -956,7 +1018,7 @@ impl World {
             ("create", 16), ("modify", 18), ("rename", 7), ("delete outside", 4), ("delete in app", 3), ("restore deleted", 3),
             ("editor save", 8), ("backup a file", 10), ("restore a version", 10), ("snapshot", 3), ("restore a snapshot", 3),
             ("backup + restore", 1), ("prune", 2), ("reopen", 2), ("scan", 10),
-            ("game output", 6), ("ignore game folder", 1), ("rename onto old name", 3), ("expire snapshots", 2), ("undo batch", 3), ("update from download", 3), ("backup drive + restore", 2),
+            ("game output", 6), ("ignore game folder", 1), ("rename onto old name", 3), ("expire snapshots", 2), ("undo batch", 3), ("update from download", 3), ("backup drive + restore", 2), ("time travel + back to now", 3),
         ];
         let total: u64 = ops.iter().map(|x| x.1).sum();
         let mut r = self.rng.next() % total;
@@ -990,6 +1052,7 @@ impl World {
             "undo batch" => self.op_undo_batch(),
             "update from download" => self.op_update_from_download(),
             "backup drive + restore" => self.op_drive_roundtrip(),
+            "time travel + back to now" => self.op_time_travel(),
             _ => { self.bump("scan"); self.scan() }
         }?;
         Ok(which)
