@@ -118,7 +118,20 @@ fn make_plan(v: &Vault, project_id: &str, sources: &[PathBuf]) -> DbResult<Plan>
         return Err("The project folder isn't reachable".into());
     }
     let ig = Ignore::parse(&v.db.one("SELECT ignore_globs FROM projects WHERE id=?", p![project_id])?.map(|r| r.s("ignore_globs")).unwrap_or_default());
-    let rows = v.db.query("SELECT id, rel_path, sha256 FROM files WHERE project_id=? AND state='present'", p![project_id])?;
+    let rows = v.db.query("SELECT id, rel_path, sha256, size, mtime, last_seen FROM files WHERE project_id=? AND state='present'", p![project_id])?;
+    // when a record may be stale (the file changed in the same moment it was
+    // last read), the file on disk decides whether it matches the download
+    let recorded: HashMap<String, (i64, i64, i64)> = rows.iter().map(|r| (r.s("rel_path"), (r.i("size"), r.i("mtime"), r.i("last_seen")))).collect();
+    let disk_sha = |rel: &str, recorded_sha: &str| -> String {
+        let Ok(path) = safe_join(&root, rel) else { return recorded_sha.to_string() };
+        let Ok(m) = std::fs::metadata(&path) else { return String::new() };
+        let mt = m.modified().map(crate::util::system_time_ms).unwrap_or(0);
+        let fresh = match recorded.get(rel) {
+            Some((size, mtime, seen)) => m.len() as i64 == *size && mt == *mtime && seen - mt > 2000,
+            None => false,
+        };
+        if fresh { recorded_sha.to_string() } else { sha256_file(&path).unwrap_or_default() }
+    };
     let by_path: HashMap<String, (String, Option<String>)> = rows.iter().map(|r| (r.s("rel_path").to_lowercase(), (r.s("rel_path"), r.os("sha256")))).collect();
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
     for r in &rows {
@@ -194,7 +207,7 @@ fn make_plan(v: &Vault, project_id: &str, sources: &[PathBuf]) -> DbResult<Plan>
         }
         let new_sha = src.sha().map_err(|e| e.to_string())?;
         let (status, old) = match &cur {
-            Some((_, Some(old))) if *old == new_sha => ("same", Some(old.clone())),
+            Some((actual, Some(old))) if *old == new_sha && disk_sha(actual, old) == new_sha => ("same", Some(old.clone())),
             Some((_, old)) => ("changed", old.clone()),
             None if safe_join(&root, &rel)?.exists() => ("changed", None), // on disk but not indexed yet
             None => ("new", None),
