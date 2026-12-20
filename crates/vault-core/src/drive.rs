@@ -212,6 +212,29 @@ pub fn status(v: &Vault) -> DbResult<Json> {
     out.set("lastOk", st.get("lastOk").cloned().unwrap_or(Json::Null));
     out.set("lastResult", st.get("lastResult").cloned().unwrap_or(Json::Null));
     out.set("lastVerify", st.get("lastVerify").cloned().unwrap_or(Json::Null));
+    out.set("lastComplete", st.get("lastComplete").cloned().unwrap_or(Json::Null));
+    // a run marked started with no job running: the app closed or crashed mid-run
+    let busy = PROGRESS.lock().map(|p| p.is_some()).unwrap_or(true);
+    let interrupted = if !busy { st.get("running").and_then(|r| r.get("at")).cloned() } else { None };
+    out.set("interrupted", interrupted.or_else(|| st.get("lastInterrupted").cloned()).unwrap_or(Json::Null));
+    // one word for the state of backups, for the UI
+    let res = st.get("lastResult");
+    let state_word = if !busy && st.get("running").is_some() {
+        "interrupted"
+    } else if !available {
+        "waitingForDrive"
+    } else {
+        match (res.and_then(|r| r.get("ok")).and_then(|x| x.as_bool()), res.and_then(|r| r.str_of("status"))) {
+            (None, _) => "none",
+            (Some(true), Some(s)) if s == "warnings" => "completedWithWarnings",
+            (Some(true), Some(s)) if s == "incomplete" => "incomplete",
+            (Some(true), _) => "completed",
+            (Some(false), Some(s)) if s == "noSpace" => "noSpace",
+            (Some(false), Some(s)) if s == "driveMissing" => "waitingForDrive",
+            (Some(false), _) => "failed",
+        }
+    };
+    out.set("state", state_word);
     out.set("nextRun", if enabled { Json::from(last_ok.map(|t| t + every).unwrap_or_else(now_ms)) } else { Json::Null });
     out.set("overdue", overdue);
     out.set("running", PROGRESS.lock().map(|p| p.clone()).unwrap_or(None).unwrap_or(Json::Null));
@@ -247,8 +270,8 @@ fn due(v: &Vault, became_available: bool) -> bool {
 // ---------------------------------------------------------------- copying
 
 enum CopyErr {
-    /// reading the source failed (file gone, locked…): skip it
-    Src(String),
+    /// reading the source failed (file gone, locked…)
+    Src(std::io::Error),
     /// the content isn't what was expected (changed while copying)
     Changed,
     /// writing to the backup drive failed: stop the run
@@ -256,7 +279,108 @@ enum CopyErr {
 }
 
 fn hash_file(p: &Path) -> std::io::Result<String> {
+    #[cfg(test)]
+    if let Some(e) = fault::get(p, "read") {
+        return Err(e);
+    }
     sha256_file(p)
+}
+
+/// `std::fs::metadata`, with test faults.
+fn meta(p: &Path) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(test)]
+    if let Some(e) = fault::get(p, "meta") {
+        return Err(e);
+    }
+    std::fs::metadata(p)
+}
+
+/// Tests make chosen paths fail with a chosen error (permission denied, a
+/// locked file…), which can't be produced for real everywhere (root, Linux).
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+    thread_local!(static F: RefCell<Vec<(PathBuf, &'static str, std::io::ErrorKind, Option<i32>)>> = const { RefCell::new(Vec::new()) });
+    pub fn set(p: &Path, op: &'static str, kind: std::io::ErrorKind) {
+        F.with(|f| f.borrow_mut().push((p.to_path_buf(), op, kind, None)));
+    }
+    pub fn clear() {
+        F.with(|f| f.borrow_mut().clear());
+    }
+    pub fn get(p: &Path, op: &str) -> Option<std::io::Error> {
+        F.with(|f| f.borrow().iter().find(|x| x.0 == p && x.1 == op).map(|x| x.3.map(std::io::Error::from_raw_os_error).unwrap_or_else(|| std::io::Error::new(x.2, "injected"))))
+    }
+}
+
+/// Why a file couldn't be backed up: a short code and words for people.
+/// "Not found" is never passed here unless the folder it was in went away;
+/// a file that's simply gone was deleted and isn't a problem.
+fn classify(e: &std::io::Error, root_gone: bool) -> (&'static str, String) {
+    use std::io::ErrorKind as K;
+    if root_gone {
+        return ("unavailable", "the project folder went away during the backup (drive unplugged or network folder offline)".into());
+    }
+    // Windows: sharing / lock violation, device not ready, network gone
+    match e.raw_os_error() {
+        #[cfg(windows)]
+        Some(32) | Some(33) => return ("locked", "another program has it open and locked".into()),
+        #[cfg(windows)]
+        Some(21) | Some(53) | Some(59) | Some(64) | Some(67) | Some(1231) => return ("unavailable", format!("the drive or network folder isn't responding ({e})")),
+        _ => {}
+    }
+    match e.kind() {
+        K::PermissionDenied => ("permission", "access was denied (no permission, or another program has it locked)".into()),
+        K::Interrupted | K::TimedOut | K::WouldBlock => ("temporary", format!("a temporary error, it'll be tried again next time ({e})")),
+        _ => ("io", format!("couldn't read it ({e})")),
+    }
+}
+
+/// Free space on the drive holding `p`, in bytes (None if unknown).
+fn free_space(p: &Path) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(n) = TEST_FREE.with(|f| f.get()) {
+        return Some(n);
+    }
+    sys_free_space(p)
+}
+#[cfg(test)]
+thread_local!(static TEST_FREE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) });
+
+#[cfg(windows)]
+fn sys_free_space(p: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    }
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let (mut a, mut t, mut f) = (0u64, 0u64, 0u64);
+    (unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut a, &mut t, &mut f) } != 0).then_some(a)
+}
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn sys_free_space(p: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    // glibc/musl struct statvfs on 64-bit Linux
+    #[repr(C)]
+    struct StatVfs {
+        bsize: u64,
+        frsize: u64,
+        blocks: u64,
+        bfree: u64,
+        bavail: u64,
+        rest: [u64; 6],
+        spare: [i32; 6],
+    }
+    extern "C" {
+        fn statvfs(path: *const std::os::raw::c_char, buf: *mut StatVfs) -> i32;
+    }
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut b: StatVfs = unsafe { std::mem::zeroed() };
+    (unsafe { statvfs(c.as_ptr(), &mut b) } == 0).then(|| b.bavail.saturating_mul(b.frsize.max(1)))
+}
+#[cfg(not(any(windows, all(target_os = "linux", target_pointer_width = "64"))))]
+fn sys_free_space(_p: &Path) -> Option<u64> {
+    None
 }
 
 /// Copies `src` to the object `dst`, via a temporary file that is synced,
@@ -273,14 +397,18 @@ fn copy_verified(src: &Path, dst: &Path, expect: &str) -> Result<i64, CopyErr> {
         }
     }
     let tmp = dir.join(format!(".tmp-{}", &new_id()[..12]));
-    let mut input = std::fs::File::open(src).map_err(|e| CopyErr::Src(e.to_string()))?;
+    #[cfg(test)]
+    if let Some(e) = fault::get(src, "read") {
+        return Err(CopyErr::Src(e));
+    }
+    let mut input = std::fs::File::open(src).map_err(CopyErr::Src)?;
     let res = (|| {
         let mut out = std::fs::File::create(&tmp).map_err(CopyErr::Dst)?;
         let mut h = Sha256::new();
         let mut buf = vec![0u8; 1 << 20];
         let mut n = 0i64;
         loop {
-            let k = input.read(&mut buf).map_err(|e| CopyErr::Src(e.to_string()))?;
+            let k = input.read(&mut buf).map_err(CopyErr::Src)?;
             if k == 0 {
                 break;
             }
@@ -330,14 +458,24 @@ fn drive_error(dest: &Path, e: &std::io::Error) -> String {
 
 /// Copies files that are new or a different size into `to` (never deletes).
 /// `base` (an ancestor of `to`) must exist: folders are never created above it.
-fn mirror_dir(from: &Path, to: &Path, base: &Path) -> Result<(i64, i64), std::io::Error> {
-    let (mut n, mut bytes) = (0, 0);
+/// Files that can't be read are returned with the reason, never dropped quietly.
+/// (files copied, bytes copied, unreadable files with the reason)
+type Mirrored = (i64, i64, Vec<(String, String)>);
+
+fn mirror_dir(from: &Path, to: &Path, base: &Path) -> Result<Mirrored, std::io::Error> {
+    let (mut n, mut bytes, mut unread) = (0, 0, Vec::new());
     if !from.is_dir() {
-        return Ok((0, 0));
+        return Ok((0, 0, unread));
     }
     let w = crate::files::walk(from, &crate::files::Ignore::parse(""));
+    for e in &w.errors {
+        unread.push((String::new(), e.clone()));
+    }
     for (rel, seen) in &w.files {
-        let (Ok(src), Ok(dst)) = (safe_join(from, rel), safe_join(to, rel)) else { continue };
+        let (Ok(src), Ok(dst)) = (safe_join(from, rel), safe_join(to, rel)) else {
+            unread.push((rel.clone(), "unsafe path".into()));
+            continue;
+        };
         if std::fs::metadata(&dst).map(|m| m.len() as i64 == seen.size).unwrap_or(false) {
             continue;
         }
@@ -352,17 +490,20 @@ fn mirror_dir(from: &Path, to: &Path, base: &Path) -> Result<(i64, i64), std::io
                 n += 1;
                 bytes += b as i64;
             }
-            Err(e) if std::fs::File::open(&src).is_err() => {
-                let _ = std::fs::remove_file(&tmp);
-                let _ = e; // source vanished or is locked: next run
-            }
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(e);
+                match std::fs::File::open(&src) {
+                    // deleted since it was listed: nothing to back up
+                    Err(se) if se.kind() == std::io::ErrorKind::NotFound => {}
+                    // the source can't be read: say so, try again next run
+                    Err(se) => unread.push((rel.clone(), classify(&se, false).1)),
+                    // the source reads fine, so writing failed: stop the run
+                    Ok(_) => return Err(e),
+                }
             }
         }
     }
-    Ok((n, bytes))
+    Ok((n, bytes, unread))
 }
 
 // ---------------------------------------------------------------- runs
@@ -485,24 +626,145 @@ To get things back, open Mothball → Settings → Backups → Backup drive, cho
 You can restore one project's files, or everything (for example on a new PC).\r\n\r\n\
 Don't edit or delete files in here by hand: Mothball removes old backups itself, as set in Settings.\r\n";
 
+/// One file that isn't backed up as it is now. `carried_from` is the date of
+/// the older copy this run keeps instead; None means this run has no copy.
+struct Issue {
+    project: String,
+    path: String,
+    kind: &'static str,
+    reason: String,
+    carried_from: Option<i64>,
+}
+impl Issue {
+    fn json(&self) -> Json {
+        let mut j = Json::obj().with("project", self.project.as_str()).with("path", self.path.as_str()).with("kind", self.kind).with("reason", self.reason.as_str());
+        if let Some(t) = self.carried_from {
+            j.set("carriedFrom", t);
+        }
+        j
+    }
+}
+
+/// How many issues go into the result (the run's problems.json has them all).
+const ISSUES_SHOWN: usize = 200;
+
+/// A file row of a manifest: [path, sha, size, mtime, carriedFrom?].
+fn row(rel: &str, sha: &str, size: i64, mtime: i64, carried_from: Option<i64>) -> Json {
+    let mut r = vec![Json::from(rel), Json::from(sha), Json::from(size), Json::from(mtime)];
+    if let Some(t) = carried_from {
+        r.push(Json::from(t));
+    }
+    Json::Arr(r)
+}
+
+/// The previous run's copy of each file of a project: path → (sha, size,
+/// mtime, date of that copy).
+fn previous_copies(prev: Option<&Json>, prev_at: i64, project_id: &str) -> HashMap<String, (String, i64, i64, i64)> {
+    let mut out = HashMap::new();
+    let Some(pj) = prev.and_then(|m| m.get("projects")?.as_arr()?.iter().find(|p| p.str_of("id").as_deref() == Some(project_id)).cloned()) else { return out };
+    let at = pj.get("at").and_then(|x| x.as_i64()).unwrap_or(prev_at);
+    for f in pj.get("files").and_then(|x| x.as_arr()).cloned().unwrap_or_default() {
+        let Some(a) = f.as_arr() else { continue };
+        let (Some(rel), Some(sha), Some(size)) = (a.first().and_then(|x| x.as_str()), a.get(1).and_then(|x| x.as_str()), a.get(2).and_then(|x| x.as_i64())) else { continue };
+        let mtime = a.get(3).and_then(|x| x.as_i64()).unwrap_or(0);
+        let from = a.get(4).and_then(|x| x.as_i64()).unwrap_or(at);
+        out.insert(rel.to_string(), (sha.to_string(), size, mtime, from));
+    }
+    out
+}
+
+/// Whether the object is on the drive and the right size.
+fn have_object(root: &Path, sha: &str, size: i64) -> bool {
+    valid_sha(sha) && std::fs::metadata(obj_path(root, sha)).map(|m| m.len() as i64 == size).unwrap_or(false)
+}
+
+/// About how many bytes a run will copy: objects not on the drive yet.
+fn bytes_to_copy(plan: &Plan) -> u64 {
+    let root = &plan.root;
+    let mut n = std::fs::metadata(&plan.db_tmp).map(|m| m.len()).unwrap_or(0);
+    let w = crate::files::walk(&plan.store.join("objects"), &crate::files::Ignore::parse(""));
+    for (rel, seen) in &w.files {
+        let sha: String = rel.split('/').collect();
+        if valid_sha(&sha) && !obj_path(root, &sha).exists() {
+            n += seen.size.max(0) as u64;
+        }
+    }
+    for pr in &plan.projects {
+        for f in &pr.files {
+            if f.sha.as_deref().map(|s| !obj_path(root, s).exists()).unwrap_or(true) {
+                n += f.size.max(0) as u64;
+            }
+        }
+    }
+    n
+}
+
+/// Space the backup drive keeps free, beyond what a run copies.
+const SPACE_MARGIN: u64 = 64 << 20;
+
+fn human(n: u64) -> String {
+    let f = n as f64;
+    if f >= 1e9 {
+        format!("{:.1} GB", f / 1e9)
+    } else {
+        format!("{:.0} MB", (f / 1e6).max(1.0))
+    }
+}
+
 /// Without the vault: copies everything new to the drive and writes the run.
-fn execute(plan: &Plan, progress: Progress) -> Result<Json, String> {
+/// Errors are (kind, message); kind is "driveMissing", "noSpace" or "failed".
+fn execute(plan: &Plan, progress: Progress) -> Result<Json, (&'static str, String)> {
     let started = now_ms();
     let root = &plan.root;
-    let derr = |e: &std::io::Error| drive_error(&plan.dest, e);
+    let fail = |e: &std::io::Error| -> (&'static str, String) {
+        let msg = drive_error(&plan.dest, e);
+        let kind = if !plan.dest.is_dir() {
+            "driveMissing"
+        } else if msg.contains("is full") {
+            "noSpace"
+        } else {
+            "failed"
+        };
+        (kind, msg)
+    };
+    let derr = |e: &std::io::Error| fail(e).1;
+
+    // enough room? If not, first remove backups beyond what's kept (never the
+    // protected ones), then check again
+    let need = bytes_to_copy(plan);
+    let mut pre_pruned = (0, 0);
+    if let Some(free) = free_space(root) {
+        if free < need + SPACE_MARGIN {
+            progress("Making room: removing backups beyond what's kept", 0, 1, 0);
+            pre_pruned = prune(root, &plan.vault_id, plan.keep).map_or((0, 0), |p| (p.removed, p.freed));
+            let free = free_space(root).unwrap_or(free);
+            if free < need + SPACE_MARGIN {
+                return Err((
+                    "noSpace",
+                    format!(
+                        "Not enough space on the backup drive: this backup needs about {} and {} is free. Free some space on the drive, keep fewer backups (Settings below), or choose a bigger drive. Your existing backups were left as they are.",
+                        human(need + SPACE_MARGIN),
+                        human(free)
+                    ),
+                ));
+            }
+        }
+    }
+
     let partial = root.join("runs").join(format!(".{}.partial", plan.run_id));
-    std::fs::create_dir(&partial).map_err(|e| derr(&e))?;
-    let res = (|| -> Result<Json, String> {
+    std::fs::create_dir(&partial).map_err(|e| fail(&e))?;
+    let res = (|| -> Result<Json, (&'static str, String)> {
         if !root.join("README.txt").exists() {
             let _ = atomic_write(&root.join("README.txt"), README.as_bytes());
         }
+        let mut issues: Vec<Issue> = Vec::new();
         // database
         progress("Copying the database", 0, 1, 0);
-        let db_sha = hash_file(&plan.db_tmp).map_err(|e| e.to_string())?;
+        let db_sha = hash_file(&plan.db_tmp).map_err(|e| ("failed", e.to_string()))?;
         let mut bytes = match copy_verified(&plan.db_tmp, &partial.join("vault.db"), &db_sha) {
             Ok(n) => n,
-            Err(CopyErr::Dst(e)) => return Err(derr(&e)),
-            Err(_) => return Err("Couldn't copy the database".into()),
+            Err(CopyErr::Dst(e)) => return Err(fail(&e)),
+            Err(_) => return Err(("failed", "Couldn't copy the database".into())),
         };
 
         // history store (versions, snapshots, checkpoints)
@@ -510,6 +772,9 @@ fn execute(plan: &Plan, progress: Progress) -> Result<Json, String> {
         let local_objects = plan.store.join("objects");
         if local_objects.is_dir() {
             let w = crate::files::walk(&local_objects, &crate::files::Ignore::parse(""));
+            for e in &w.errors {
+                issues.push(Issue { project: String::new(), path: "saved versions".into(), kind: "io", reason: e.clone(), carried_from: None });
+            }
             for (rel, seen) in &w.files {
                 let sha: String = rel.split('/').collect();
                 if valid_sha(&sha) && rel.len() == 65 {
@@ -527,54 +792,95 @@ fn execute(plan: &Plan, progress: Progress) -> Result<Json, String> {
             if dst.exists() {
                 continue;
             }
-            match copy_verified(&obj_path(&plan.store, sha), &dst, sha) {
+            let src = obj_path(&plan.store, sha);
+            match copy_verified(&src, &dst, sha) {
                 Ok(n) => {
                     new_hist += 1;
                     bytes += n;
                 }
-                Err(CopyErr::Dst(e)) => return Err(derr(&e)),
-                // removed (pruned) since it was listed
-                Err(_) => {
+                Err(CopyErr::Dst(e)) => return Err(fail(&e)),
+                // removed (pruned) since it was listed: nothing to keep
+                Err(CopyErr::Src(e)) if e.kind() == std::io::ErrorKind::NotFound && !src.exists() => {
+                    gone.insert(sha.clone());
+                }
+                Err(CopyErr::Src(e)) => {
+                    let (kind, reason) = classify(&e, false);
+                    issues.push(Issue { project: String::new(), path: format!("saved version {}", &sha[..12]), kind, reason, carried_from: None });
+                    gone.insert(sha.clone());
+                }
+                Err(CopyErr::Changed) => {
+                    issues.push(Issue {
+                        project: String::new(),
+                        path: format!("saved version {}", &sha[..12]),
+                        kind: "damaged",
+                        reason: "the stored copy on this PC doesn't match its checksum (damaged on this PC); it wasn't copied".into(),
+                        carried_from: None,
+                    });
                     gone.insert(sha.clone());
                 }
             }
         }
         store.retain(|(s, _)| !gone.contains(s));
         for sub in ["history", "snapshots"] {
-            let (_, b) = mirror_dir(&plan.store.join(sub), &root.join("store").join(sub), root).map_err(|e| derr(&e))?;
+            let (_, b, unread) = mirror_dir(&plan.store.join(sub), &root.join("store").join(sub), root).map_err(|e| fail(&e))?;
             bytes += b;
+            for (rel, reason) in unread {
+                issues.push(Issue { project: String::new(), path: format!("{sub}/{rel}"), kind: "io", reason, carried_from: None });
+            }
         }
-        let (_, b) = mirror_dir(&plan.data_dir.join("pictures"), &root.join("pictures"), root).map_err(|e| derr(&e))?;
+        let (_, b, unread) = mirror_dir(&plan.data_dir.join("pictures"), &root.join("pictures"), root).map_err(|e| fail(&e))?;
         bytes += b;
+        for (rel, reason) in unread {
+            issues.push(Issue { project: String::new(), path: format!("pictures/{rel}"), kind: "io", reason, carried_from: None });
+        }
 
         // project files
         let prev = list_runs_in(root).into_iter().find(|r| r.summary.str_of("vaultId").as_deref() == Some(plan.vault_id.as_str()));
         let prev_manifest = prev.as_ref().and_then(|r| read_manifest(&r.dir).ok());
+        let prev_at = prev.as_ref().and_then(|r| r.summary.get("createdAt").and_then(|x| x.as_i64())).unwrap_or(0);
         let total: i64 = plan.projects.iter().map(|p| p.files.len() as i64).sum();
         let (mut done, mut files_n, mut new_files) = (0i64, 0i64, 0i64);
-        let mut skipped: Vec<Json> = Vec::new();
-        let mut skipped_n = 0i64;
+        let mut deleted: Vec<Json> = Vec::new();
+        let mut deleted_n = 0i64;
         let mut carried: Vec<Json> = Vec::new();
         let mut sizes: HashMap<String, i64> = store.iter().cloned().collect();
         let mut pjs = Vec::new();
         for pr in &plan.projects {
             let mut entry = Json::obj().with("id", pr.id.as_str()).with("name", pr.name.as_str()).with("root", pr.root.to_string_lossy().to_string());
             let mut rows: Vec<Json> = Vec::new();
+            let old = previous_copies(prev_manifest.as_ref(), prev_at, &pr.id);
             if !pr.root.is_dir() {
                 // folder not reachable (drive unplugged?): keep what the
                 // previous backup had for it rather than backing up nothing
-                let old = prev_manifest.as_ref().and_then(|m| m.get("projects")?.as_arr()?.iter().find(|p| p.str_of("id").as_deref() == Some(pr.id.as_str())).cloned());
-                if let Some(old) = old {
-                    for (rel, sha, size, mtime) in manifest_files(&old) {
-                        sizes.insert(sha.clone(), size);
-                        rows.push(Json::Arr(vec![Json::from(rel), Json::from(sha), Json::from(size), Json::from(mtime)]));
+                if prev_manifest.as_ref().and_then(|m| m.get("projects")?.as_arr()?.iter().find(|p| p.str_of("id").as_deref() == Some(pr.id.as_str())).cloned()).is_some() {
+                    let mut oldest = i64::MAX;
+                    let mut lost = 0;
+                    let mut keys: Vec<&String> = old.keys().collect();
+                    keys.sort();
+                    for rel in keys {
+                        let (sha, size, mtime, from) = &old[rel];
+                        if !have_object(root, sha, *size) {
+                            lost += 1;
+                            issues.push(Issue { project: pr.name.clone(), path: rel.clone(), kind: "missingOnDrive", reason: "its older copy is no longer on the backup drive".into(), carried_from: None });
+                            continue;
+                        }
+                        sizes.insert(sha.clone(), *size);
+                        oldest = oldest.min(*from);
+                        rows.push(row(rel, sha, *size, *mtime, Some(*from)));
                     }
-                    entry.set("carriedFrom", old.get("at").cloned().or_else(|| prev.as_ref().and_then(|r| r.summary.get("createdAt").cloned())).unwrap_or(Json::Null));
-                    entry.set("at", old.get("at").cloned().unwrap_or(Json::Null));
+                    let from = if oldest == i64::MAX { prev_at } else { oldest };
+                    entry.set("carriedFrom", from);
+                    entry.set("at", from);
                     carried.push(Json::from(pr.name.as_str()));
+                    issues.push(Issue {
+                        project: pr.name.clone(),
+                        path: String::new(),
+                        kind: "unavailable",
+                        reason: format!("project folder not reachable; {} file(s) kept from older backups{}", rows.len(), if lost > 0 { format!(", {lost} with no copy") } else { String::new() }),
+                        carried_from: Some(from),
+                    });
                 } else {
-                    skipped_n += pr.files.len() as i64;
-                    skipped.push(Json::obj().with("project", pr.name.as_str()).with("path", "").with("reason", "project folder not reachable"));
+                    issues.push(Issue { project: pr.name.clone(), path: String::new(), kind: "unavailable", reason: format!("project folder not reachable and never backed up before ({} file(s) with no copy)", pr.files.len()), carried_from: None });
                 }
                 done += pr.files.len() as i64;
                 entry.set("files", Json::Arr(rows));
@@ -587,21 +893,40 @@ fn execute(plan: &Plan, progress: Progress) -> Result<Json, String> {
                 if done % 64 == 0 {
                     progress("Copying project files", done, total, bytes);
                 }
-                let mut skip = |reason: &str| {
-                    skipped_n += 1;
-                    if skipped.len() < 50 {
-                        skipped.push(Json::obj().with("project", pr.name.as_str()).with("path", f.rel.as_str()).with("reason", reason));
+                // can't back it up now: keep the previous copy if there is one
+                let mut problem = |kind: &'static str, reason: String| {
+                    let keep = old.get(&f.rel).filter(|(sha, size, _, _)| have_object(root, sha, *size));
+                    if let Some((sha, size, mtime, from)) = keep {
+                        sizes.insert(sha.clone(), *size);
+                        rows.push(row(&f.rel, sha, *size, *mtime, Some(*from)));
                     }
+                    issues.push(Issue { project: pr.name.clone(), path: f.rel.clone(), kind, reason, carried_from: keep.map(|k| k.3) });
                 };
                 let Ok(path) = safe_join(&pr.root, &f.rel) else {
-                    skip("unsafe path");
+                    problem("unsafe", "unsafe path".into());
                     continue;
                 };
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    continue; // deleted since the last scan: not part of the project now
+                let meta = match meta(&path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        // gone, and the project folder is still there: really
+                        // deleted (the next scan records it); anything else is
+                        // a problem, never a deletion
+                        let root_gone = !pr.root.is_dir();
+                        if e.kind() == std::io::ErrorKind::NotFound && !root_gone {
+                            deleted_n += 1;
+                            if deleted.len() < ISSUES_SHOWN {
+                                deleted.push(Json::obj().with("project", pr.name.as_str()).with("path", f.rel.as_str()));
+                            }
+                        } else {
+                            let (kind, reason) = classify(&e, root_gone);
+                            problem(kind, reason);
+                        }
+                        continue;
+                    }
                 };
                 if crate::files::is_cloud_placeholder(&meta) {
-                    skip("only in OneDrive, not on this PC");
+                    problem("cloudOnly", "only in OneDrive, not downloaded to this PC".into());
                     continue;
                 }
                 let size = meta.len() as i64;
@@ -613,36 +938,37 @@ fn execute(plan: &Plan, progress: Progress) -> Result<Json, String> {
                         _ => match hash_file(&path) {
                             Ok(h) => h,
                             Err(e) => {
-                                skip(&format!("couldn't read it: {e}"));
+                                let (kind, reason) = classify(&e, !pr.root.is_dir());
+                                problem(kind, reason);
                                 break;
                             }
                         },
                     };
-                    let dst = obj_path(root, &sha);
-                    if dst.exists() {
+                    if have_object(root, &sha, size) {
                         ok = Some(sha);
                         break;
                     }
-                    match copy_verified(&path, &dst, &sha) {
+                    match copy_verified(&path, &obj_path(root, &sha), &sha) {
                         Ok(n) => {
                             bytes += n;
                             new_files += 1;
                             ok = Some(sha);
                             break;
                         }
-                        Err(CopyErr::Dst(e)) => return Err(derr(&e)),
+                        Err(CopyErr::Dst(e)) => return Err(fail(&e)),
                         Err(CopyErr::Src(e)) => {
-                            skip(&format!("couldn't read it: {e}"));
+                            let (kind, reason) = classify(&e, !pr.root.is_dir());
+                            problem(kind, reason);
                             break;
                         }
                         Err(CopyErr::Changed) if attempt == 0 => continue,
-                        Err(CopyErr::Changed) => skip("kept changing while being copied"),
+                        Err(CopyErr::Changed) => problem("changing", "it kept changing while being copied".into()),
                     }
                 }
                 if let Some(sha) = ok {
                     files_n += 1;
                     sizes.insert(sha.clone(), size);
-                    rows.push(Json::Arr(vec![Json::from(f.rel.as_str()), Json::from(sha), Json::from(size), Json::from(mtime)]));
+                    rows.push(row(&f.rel, &sha, size, mtime, None));
                 }
             }
             entry.set("files", Json::Arr(rows));
@@ -656,11 +982,30 @@ fn execute(plan: &Plan, progress: Progress) -> Result<Json, String> {
                 Ok(m) if m.len() as i64 == *size => {}
                 Ok(_) => {
                     let _ = std::fs::remove_file(obj_path(root, sha));
-                    return Err(format!("A file on the backup drive was incomplete ({}); it will be copied again next time.", &sha[..12]));
+                    return Err(("failed", format!("A file on the backup drive was incomplete ({}); it will be copied again next time.", &sha[..12])));
                 }
-                Err(e) => return Err(derr(&e)),
+                Err(e) => return Err(fail(&e)),
             }
         }
+
+        // complete: every file is in, as it is now; warnings: every file has a
+        // copy but some are older ones (or a saved version/picture wasn't
+        // copied); incomplete: some file has no copy at all in this run
+        let no_copy = issues.iter().filter(|i| i.carried_from.is_none() && !i.project.is_empty()).count() as i64;
+        let older = issues.iter().filter(|i| i.carried_from.is_some()).count() as i64;
+        let other = issues.iter().filter(|i| i.project.is_empty()).count() as i64;
+        let status = if no_copy > 0 {
+            "incomplete"
+        } else if older > 0 || other > 0 {
+            "warnings"
+        } else {
+            "complete"
+        };
+        let problems = Json::obj()
+            .with("status", status)
+            .with("issues", Json::Arr(issues.iter().map(Issue::json).collect()))
+            .with("deleted", Json::Arr(deleted.clone()))
+            .with("deletedCount", deleted_n);
 
         let manifest = Json::obj()
             .with("format", FORMAT)
@@ -672,16 +1017,22 @@ fn execute(plan: &Plan, progress: Progress) -> Result<Json, String> {
             .with("storageRoot", plan.store.to_string_lossy().to_string())
             .with("managedRoot", plan.managed_root.to_string_lossy().to_string())
             .with("dbSha256", db_sha.as_str())
+            .with("status", status)
             .with("projects", Json::Arr(pjs.clone()));
-        let w = |name: &str, data: &[u8]| atomic_write(&partial.join(name), data).map_err(|e| derr(&e));
+        let w = |name: &str, data: &[u8]| atomic_write(&partial.join(name), data).map_err(|e| fail(&e));
         let objs: String = store.iter().map(|(s, n)| format!("{s} {n}\n")).collect();
         w("objects.txt", objs.as_bytes())?;
+        w("problems.json", problems.to_string().as_bytes())?;
         w("manifest.json", manifest.to_string().as_bytes())?;
         let summary = Json::obj()
             .with("format", FORMAT)
             .with("app", crate::APP_VERSION)
             .with("vaultId", plan.vault_id.as_str())
             .with("createdAt", plan.created_at)
+            .with("status", status)
+            .with("noCopy", no_copy)
+            .with("olderCopies", older)
+            .with("otherIssues", other)
             .with("files", files_n)
             .with("historyItems", store.len())
             .with("bytes", sizes.values().sum::<i64>())
@@ -700,12 +1051,15 @@ fn execute(plan: &Plan, progress: Progress) -> Result<Json, String> {
                 ),
             );
         w("summary.json", summary.to_string().as_bytes())?;
-        std::fs::rename(&partial, root.join("runs").join(&plan.run_id)).map_err(|e| derr(&e))?;
+        std::fs::rename(&partial, root.join("runs").join(&plan.run_id)).map_err(|e| fail(&e))?;
 
         progress("Removing old backups", 0, 1, bytes);
-        let (removed, freed) = prune(root, &plan.vault_id, plan.keep);
+        let pr = prune(root, &plan.vault_id, plan.keep).unwrap_or_default();
+        let shown: Vec<&Issue> = issues.iter().take(ISSUES_SHOWN).collect();
+        let skipped: Vec<Json> = issues.iter().filter(|i| i.carried_from.is_none()).take(50).map(Issue::json).collect();
         Ok(Json::obj()
             .with("ok", true)
+            .with("status", status)
             .with("runId", plan.run_id.as_str())
             .with("files", files_n)
             .with("newFiles", new_files)
@@ -713,32 +1067,95 @@ fn execute(plan: &Plan, progress: Progress) -> Result<Json, String> {
             .with("newHistoryItems", new_hist)
             .with("bytesCopied", bytes)
             .with("carriedOver", Json::Arr(carried))
+            .with("issues", Json::Arr(shown.iter().map(|i| i.json()).collect()))
+            .with("issueCount", issues.len())
+            .with("noCopyCount", no_copy)
+            .with("olderCopyCount", older)
+            .with("otherIssueCount", other)
             .with("skipped", Json::Arr(skipped))
-            .with("skippedCount", skipped_n)
-            .with("removedRuns", removed)
-            .with("freedBytes", freed)
+            .with("skippedCount", no_copy + other)
+            .with("deleted", Json::Arr(deleted))
+            .with("deletedCount", deleted_n)
+            .with("removedRuns", pr.removed + pre_pruned.0)
+            .with("freedBytes", pr.freed + pre_pruned.1)
+            .with("keptExtra", Json::Arr(pr.kept_extra))
             .with("ms", now_ms() - started))
     })();
     if res.is_err() {
         let _ = std::fs::remove_dir_all(&partial);
     }
+    let _ = derr;
     res
 }
 
-/// Removes this vault's oldest runs beyond `keep`, stale unfinished runs, and
-/// objects no remaining run refers to. Returns (runs removed, bytes freed).
-fn prune(root: &Path, vault_id: &str, keep: usize) -> (i64, i64) {
+#[derive(Default)]
+struct Pruned {
+    removed: i64,
+    freed: i64,
+    /// runs kept beyond the "keep newest N" setting, and why
+    kept_extra: Vec<Json>,
+}
+
+/// Whether a run backed up every file as it was (runs from before 0.16 have
+/// no status: complete unless a whole project was carried over).
+fn run_complete(summary: &Json) -> bool {
+    match summary.str_of("status") {
+        Some(s) => s == "complete",
+        None => !summary.get("projects").and_then(|x| x.as_arr()).map(|a| a.iter().any(|p| p.get("carriedFrom").and_then(|c| c.as_i64()).is_some())).unwrap_or(false),
+    }
+}
+
+/// Which of this vault's runs to keep (newest first in, same order out) and
+/// why: the newest `keep`, plus the newest complete run and the newest
+/// verified one, so incomplete runs never push out the last good recovery
+/// point. At most two runs over the setting.
+fn retained(mine: &[&RunInfo], keep: usize) -> Vec<Option<&'static str>> {
+    let mut why: Vec<Option<&'static str>> = mine.iter().enumerate().map(|(i, _)| (i < keep.max(1)).then_some("newest")).collect();
+    if let Some(i) = mine.iter().position(|r| run_complete(&r.summary)) {
+        why[i].get_or_insert("newest complete backup");
+    }
+    if let Some(i) = mine.iter().position(|r| r.summary.get("verifiedAt").and_then(|x| x.as_i64()).is_some()) {
+        why[i].get_or_insert("newest backup checked file by file");
+    }
+    why
+}
+
+/// Removes this vault's runs beyond what's kept (see [`retained`]), stale
+/// unfinished runs, and objects no remaining run refers to.
+///
+/// Crash-safe: a run is first renamed to `runs/.<id>.deleting` (one atomic
+/// step, after which it's no longer a backup), then deleted; leftovers are
+/// finished next time. Objects are only collected when every remaining run's
+/// lists can be read, and only objects older than a day.
+fn prune(root: &Path, vault_id: &str, keep: usize) -> Option<Pruned> {
+    let mut out = Pruned::default();
+    let now = now_ms();
+    // finish deletions an earlier prune started
+    if let Ok(rd) = std::fs::read_dir(root.join("runs")) {
+        for e in rd.flatten() {
+            if e.file_name().to_string_lossy().ends_with(".deleting") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
     let runs = list_runs_in(root);
     let mine: Vec<&RunInfo> = runs.iter().filter(|r| r.summary.str_of("vaultId").as_deref() == Some(vault_id)).collect();
-    let mut removed = 0;
-    for r in mine.iter().skip(keep.max(1)) {
-        if std::fs::remove_dir_all(&r.dir).is_ok() {
-            removed += 1;
+    let why = retained(&mine, keep);
+    for (r, w) in mine.iter().zip(&why) {
+        match w {
+            Some("newest") => {}
+            Some(reason) => out.kept_extra.push(Json::obj().with("id", r.id.as_str()).with("createdAt", r.summary.get("createdAt").cloned().unwrap_or(Json::Null)).with("reason", *reason)),
+            None => {
+                let gone = root.join("runs").join(format!(".{}.deleting", r.id));
+                if std::fs::rename(&r.dir, &gone).is_ok() {
+                    out.removed += 1;
+                    let _ = std::fs::remove_dir_all(&gone);
+                }
+            }
         }
     }
     // unfinished runs: another Mothball could be writing one right now, so
     // only clean up old ones, and don't collect objects while one is young
-    let now = now_ms();
     let mut young_partial = false;
     if let Ok(rd) = std::fs::read_dir(root.join("runs")) {
         for e in rd.flatten() {
@@ -753,11 +1170,10 @@ fn prune(root: &Path, vault_id: &str, keep: usize) -> (i64, i64) {
             }
         }
     }
-    if removed == 0 || young_partial {
-        return (removed, 0);
+    if out.removed == 0 || young_partial {
+        return Some(out);
     }
-    let Some(live) = referenced(root) else { return (removed, 0) };
-    let mut freed = 0;
+    let Some(live) = referenced(root) else { return Some(out) };
     let w = crate::files::walk(&root.join("objects"), &crate::files::Ignore::parse(""));
     for (rel, seen) in &w.files {
         let p = root.join("objects").join(rel);
@@ -771,14 +1187,14 @@ fn prune(root: &Path, vault_id: &str, keep: usize) -> (i64, i64) {
         }
         let sha: String = rel.split('/').collect();
         if old && valid_sha(&sha) && !live.contains(&sha) && std::fs::remove_file(&p).is_ok() {
-            freed += seen.size;
+            out.freed += seen.size;
         }
     }
-    (removed, freed)
+    Some(out)
 }
 
 /// Every object any complete run refers to; None if a run can't be read (then
-/// nothing is collected, to be safe).
+/// nothing is collected, to be safe). Includes runs of other PCs.
 fn referenced(root: &Path) -> Option<HashSet<String>> {
     let mut live = HashSet::new();
     for r in list_runs_in(root) {
@@ -798,11 +1214,32 @@ fn referenced(root: &Path) -> Option<HashSet<String>> {
     Some(live)
 }
 
+/// Marks a run as started, so one cut short by the app closing or crashing
+/// is reported as interrupted (and its unfinished folder removed) next time.
+fn begin(v: &Vault, root: &Path, run_id: &str) -> DbResult<()> {
+    let mut st = state(v);
+    if let Some(r) = st.get("running").cloned() {
+        if let Some(id) = r.str_of("runId") {
+            if !id.is_empty() && !id.contains(['/', '\\']) {
+                let _ = std::fs::remove_dir_all(root.join("runs").join(format!(".{id}.partial")));
+            }
+        }
+        st.set("lastInterrupted", r.get("at").cloned().unwrap_or(Json::Null));
+    }
+    st.set("running", Json::obj().with("runId", run_id).with("at", now_ms()));
+    meta_put(v, "backup_drive_state", &st)
+}
+
 fn finish(v: &Vault, result: &Json) -> DbResult<()> {
     let mut st = state(v);
+    st.remove("running");
     st.set("lastRun", now_ms());
     if result.get("ok").and_then(|x| x.as_bool()) == Some(true) {
         st.set("lastOk", now_ms());
+        if result.str_of("status").as_deref() == Some("complete") {
+            st.set("lastComplete", now_ms());
+            st.remove("lastInterrupted");
+        }
     }
     st.set("lastResult", result.clone());
     meta_put(v, "backup_drive_state", &st)
@@ -814,15 +1251,16 @@ pub fn backup(w: With, progress: Progress) -> DbResult<Json> {
     if dest.as_os_str().is_empty() {
         return Err("Choose a backup drive first".into());
     }
-    let plan = match with(w, |v| prepare(v, &dest)) {
+    let plan = match with(w, |v| prepare(v, &dest).and_then(|p| begin(v, &p.root, &p.run_id).map(|_| p))) {
         Ok(p) => p,
         Err(e) => {
-            let r = Json::obj().with("ok", false).with("error", e.as_str());
+            let kind = if !dest.is_dir() { "driveMissing" } else { "failed" };
+            let r = Json::obj().with("ok", false).with("status", kind).with("error", e.as_str());
             with(w, |v| finish(v, &r))?;
             return Ok(r);
         }
     };
-    let r = execute(&plan, progress).unwrap_or_else(|e| Json::obj().with("ok", false).with("error", e));
+    let r = execute(&plan, progress).unwrap_or_else(|(kind, e)| Json::obj().with("ok", false).with("status", kind).with("error", e));
     let _ = std::fs::remove_file(&plan.db_tmp);
     with(w, |v| finish(v, &r))?;
     Ok(r)
@@ -841,13 +1279,21 @@ pub fn runs(v: &Vault, dest: Option<&Path>) -> DbResult<Json> {
         return Err("The backup drive isn't connected".into());
     }
     let me = vault_id(v)?;
-    let list: Vec<Json> = list_runs_in(&root)
-        .into_iter()
+    let keep = settings(v)?.get("keep").and_then(|x| x.as_i64()).unwrap_or(30).max(1) as usize;
+    let all = list_runs_in(&root);
+    let mine: Vec<&RunInfo> = all.iter().filter(|r| r.summary.str_of("vaultId").as_deref() == Some(me.as_str())).collect();
+    let why: HashMap<&str, &str> = mine.iter().zip(retained(&mine, keep)).filter_map(|(r, w)| Some((r.id.as_str(), w?))).collect();
+    let list: Vec<Json> = all
+        .iter()
         .map(|r| {
             let mine = r.summary.str_of("vaultId").as_deref() == Some(me.as_str());
             let mut j = r.summary.clone();
             j.set("id", r.id.as_str());
             j.set("mine", mine);
+            j.set("status", r.summary.str_of("status").unwrap_or_else(|| (if run_complete(&r.summary) { "complete" } else { "warnings" }).into()));
+            if let Some(w) = why.get(r.id.as_str()).filter(|w| **w != "newest") {
+                j.set("keptBecause", *w);
+            }
             j
         })
         .collect();
@@ -1220,6 +1666,12 @@ pub fn verify(w: With, progress: Progress) -> DbResult<Json> {
     }
     let db_ok = matches!(Db::open_readonly(&run.dir.join("vault.db")).and_then(|db| db.one("PRAGMA integrity_check", p![])), Ok(Some(r)) if r.vals[0].as_str() == Some("ok"));
     let ok = bad.is_empty() && db_ok;
+    if ok {
+        // protected from pruning as the newest checked backup (see `retained`)
+        let mut sm = run.summary.clone();
+        sm.set("verifiedAt", now_ms());
+        let _ = atomic_write(&run.dir.join("summary.json"), sm.to_string().as_bytes());
+    }
     let r = Json::obj()
         .with("ok", ok)
         .with("kind", "verify")
@@ -1466,7 +1918,8 @@ mod tests {
         });
         assert!(pulled.get());
         assert!(r.is_err(), "the run fails");
-        assert!(r.unwrap_err().contains("disconnected"));
+        let (kind, msg) = r.unwrap_err();
+        assert!(msg.contains("disconnected") && kind == "driveMissing", "{kind}: {msg}");
         fs::rename(drive.with_file_name("E-unplugged"), &drive).unwrap();
         assert_eq!(list_runs_in(&root_of(&drive)).len(), 0, "no half-written backup is listed");
         let _ = fs::remove_file(&plan.db_tmp);
@@ -1531,5 +1984,361 @@ mod tests {
             assert!(versions::object_path(&v3, &sha).unwrap().exists(), "version content restored");
         }
         assert_eq!(settings(&v3).unwrap().str_of("dest").unwrap(), drive.to_string_lossy());
+    }
+
+    // ------------------------------------------------ Phase 1 reliability
+
+    fn ok(r: &Json) -> bool {
+        r.get("ok").and_then(|x| x.as_bool()) == Some(true)
+    }
+    fn st(r: &Json) -> String {
+        r.str_of("status").unwrap_or_default()
+    }
+    fn newest(drive: &Path) -> Json {
+        read_manifest(&list_runs_in(&root_of(drive)).remove(0).dir).unwrap()
+    }
+    /// The newest run's row for a file: (sha, carriedFrom).
+    fn row_of(drive: &Path, pid: &str, rel: &str) -> Option<(String, Option<i64>)> {
+        let m = newest(drive);
+        let pj = project_in(&m, pid).unwrap();
+        pj.get("files")?.as_arr()?.iter().find_map(|f| {
+            let a = f.as_arr()?;
+            (a[0].as_str()? == rel).then(|| (a[1].as_str().unwrap().to_string(), a.get(4).and_then(|x| x.as_i64())))
+        })
+    }
+    fn first_issue(r: &Json) -> Json {
+        r.get("issues").unwrap().as_arr().unwrap()[0].clone()
+    }
+
+    #[test]
+    fn permission_denied_keeps_the_last_good_copy_and_says_so() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        let r1 = backup(&w, &quiet).unwrap();
+        assert_eq!(st(&r1), "complete");
+        let (sha1, _) = row_of(&drive, &pid, "main.gsc").unwrap();
+        let at1 = list_runs_in(&root_of(&drive))[0].summary.get("createdAt").and_then(|x| x.as_i64()).unwrap();
+        // edited, then Windows refuses to let us look at it
+        bump(&d.join("main.gsc"), "init() { changed(); }\n");
+        fault::set(&d.join("main.gsc"), "meta", std::io::ErrorKind::PermissionDenied);
+        let r = backup(&w, &quiet).unwrap();
+        fault::clear();
+        assert!(ok(&r));
+        assert_eq!(st(&r), "warnings", "{}", r.pretty());
+        let i = first_issue(&r);
+        assert_eq!((i.str_of("project").unwrap(), i.str_of("path").unwrap(), i.str_of("kind").unwrap()), ("Golf".into(), "main.gsc".into(), "permission".into()));
+        assert!(i.str_of("reason").unwrap().contains("denied"));
+        assert_eq!(i.get("carriedFrom").and_then(|x| x.as_i64()), Some(at1), "the date of the copy kept");
+        // still in the newest backup: the previous copy, marked as such
+        assert_eq!(row_of(&drive, &pid, "main.gsc"), Some((sha1.clone(), Some(at1))));
+        assert_eq!(r.get("deletedCount").and_then(|x| x.as_i64()), Some(0), "a failed lookup is never a deletion");
+        // and the whole list is kept with the run
+        let pj = Json::parse(&fs::read_to_string(list_runs_in(&root_of(&drive))[0].dir.join("problems.json")).unwrap()).unwrap();
+        assert_eq!(pj.get("issues").unwrap().as_arr().unwrap().len(), 1);
+        // the carried copy keeps its original date through later runs too
+        fault::set(&d.join("main.gsc"), "meta", std::io::ErrorKind::PermissionDenied);
+        backup(&w, &quiet).unwrap();
+        fault::clear();
+        assert_eq!(row_of(&drive, &pid, "main.gsc"), Some((sha1, Some(at1))));
+        // readable again: the new content is backed up, nothing carried
+        let r = backup(&w, &quiet).unwrap();
+        assert_eq!(st(&r), "complete");
+        assert_eq!(row_of(&drive, &pid, "main.gsc").unwrap().1, None);
+        assert!(status(&v).unwrap().get("lastComplete").and_then(|x| x.as_i64()).is_some());
+    }
+
+    #[test]
+    fn unreadable_and_locked_files_are_reported_never_dropped() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        // can be looked at but not read (locked, damaged sector…)
+        bump(&d.join("maps/big.bin"), "new contents");
+        crate::files::scan(&v, &pid).unwrap();
+        bump(&d.join("maps/big.bin"), "newer contents"); // so it must be read again
+        fault::set(&d.join("maps/big.bin"), "read", std::io::ErrorKind::Other);
+        let r = backup(&w, &quiet).unwrap();
+        fault::clear();
+        assert_eq!(st(&r), "warnings", "{}", r.pretty());
+        assert_eq!(first_issue(&r).str_of("kind").as_deref(), Some("io"));
+        assert!(row_of(&drive, &pid, "maps/big.bin").unwrap().1.is_some(), "older copy kept");
+
+        // a new file that can't be read has no older copy: the run is incomplete
+        fs::write(d.join("new.gsc"), "x").unwrap();
+        crate::files::scan(&v, &pid).unwrap();
+        fault::set(&d.join("new.gsc"), "meta", std::io::ErrorKind::PermissionDenied);
+        let r = backup(&w, &quiet).unwrap();
+        fault::clear();
+        assert!(ok(&r));
+        assert_eq!(st(&r), "incomplete");
+        assert_eq!(r.get("noCopyCount").and_then(|x| x.as_i64()), Some(1));
+        let i = r.get("issues").unwrap().as_arr().unwrap().iter().find(|i| i.str_of("path").as_deref() == Some("new.gsc")).cloned().unwrap();
+        assert!(i.get("carriedFrom").is_none());
+        assert_eq!(status(&v).unwrap().str_of("state").as_deref(), Some("incomplete"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn real_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        bump(&d.join("main.gsc"), "secret();\n");
+        fs::set_permissions(d.join("main.gsc"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(d.join("main.gsc")).is_ok() {
+            fs::set_permissions(d.join("main.gsc"), fs::Permissions::from_mode(0o644)).unwrap();
+            eprintln!("running as root: real permission errors can't happen here (CI covers this)");
+            return;
+        }
+        let r = backup(&w, &quiet).unwrap();
+        fs::set_permissions(d.join("main.gsc"), fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(st(&r), "warnings", "{}", r.pretty());
+        assert_eq!(first_issue(&r).str_of("kind").as_deref(), Some("permission"));
+        assert!(row_of(&drive, &pid, "main.gsc").unwrap().1.is_some());
+    }
+
+    #[test]
+    fn a_missing_file_is_a_deletion_not_a_problem() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        // deleted, not yet rescanned: the database still lists it
+        fs::remove_file(d.join("maps/big.bin")).unwrap();
+        let r = backup(&w, &quiet).unwrap();
+        assert_eq!(st(&r), "complete", "{}", r.pretty());
+        assert_eq!(r.get("deletedCount").and_then(|x| x.as_i64()), Some(1));
+        assert_eq!(r.get("deleted").unwrap().as_arr().unwrap()[0].str_of("path").as_deref(), Some("maps/big.bin"));
+        assert!(row_of(&drive, &pid, "maps/big.bin").is_none(), "not carried into the new backup");
+        // still in the older one, where it can be restored from
+        let runs = list_runs_in(&root_of(&drive));
+        let older = read_manifest(&runs[1].dir).unwrap();
+        assert!(manifest_files(&project_in(&older, &pid).unwrap()).iter().any(|f| f.0 == "maps/big.bin"));
+    }
+
+    #[test]
+    fn project_folder_disconnected_mid_backup_is_not_a_deletion() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        for i in 0..100 {
+            fs::write(d.join(format!("f{i:03}.txt")), format!("{i}")).unwrap();
+        }
+        crate::files::scan(&v, &pid).unwrap();
+        assert!(ok(&backup(&w, &quiet).unwrap()));
+        let away = d.with_file_name("proj-unplugged");
+        let pulled = std::cell::Cell::new(false);
+        let r = backup(&w, &|phase, done, _, _| {
+            if phase == "Copying project files" && done >= 64 && !pulled.get() {
+                pulled.set(true);
+                fs::rename(&d, &away).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(pulled.get());
+        assert_eq!(r.get("deletedCount").and_then(|x| x.as_i64()), Some(0), "{}", r.pretty());
+        assert_eq!(st(&r), "warnings");
+        assert!(r.get("issues").unwrap().as_arr().unwrap().iter().all(|i| i.str_of("kind").as_deref() == Some("unavailable") && i.get("carriedFrom").is_some()));
+        // every file is still in the newest backup
+        let m = newest(&drive);
+        assert_eq!(manifest_files(&project_in(&m, &pid).unwrap()).len(), 102);
+        fs::rename(&away, &d).unwrap();
+    }
+
+    #[test]
+    fn interrupted_backup_is_reported_and_cleaned_up() {
+        let (_t, v, _d, _pid, drive) = setup();
+        let w = sync(&v);
+        // the app closes in the middle of a run: started, never finished
+        let plan = prepare(&v, &drive).unwrap();
+        begin(&v, &plan.root, &plan.run_id).unwrap();
+        fs::create_dir(plan.root.join("runs").join(format!(".{}.partial", plan.run_id))).unwrap();
+        let _ = fs::remove_file(&plan.db_tmp);
+        let s = status(&v).unwrap();
+        assert_eq!(s.str_of("state").as_deref(), Some("interrupted"));
+        assert!(s.get("interrupted").and_then(|x| x.as_i64()).is_some());
+        // next run: the half-written folder is gone, and the run completes
+        let r = backup(&w, &quiet).unwrap();
+        assert_eq!(st(&r), "complete");
+        assert!(!plan.root.join("runs").join(format!(".{}.partial", plan.run_id)).exists());
+        assert_eq!(list_runs_in(&plan.root).len(), 1);
+        assert_eq!(status(&v).unwrap().str_of("state").as_deref(), Some("completed"));
+    }
+
+    /// Makes every object look a few days old, so pruning may collect them.
+    fn age_objects(root: &Path) {
+        let w = crate::files::walk(&root.join("objects"), &crate::files::Ignore::parse(""));
+        for rel in w.files.keys() {
+            let f = fs::File::options().append(true).open(root.join("objects").join(rel)).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86400)).unwrap();
+        }
+    }
+    fn assert_every_run_restorable(root: &Path) {
+        for sha in referenced(root).unwrap() {
+            assert!(obj_path(root, &sha).exists(), "object {sha} referenced by a kept backup but missing");
+        }
+    }
+
+    #[test]
+    fn repeated_incomplete_backups_never_push_out_the_last_complete_one() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        let root = root_of(&drive);
+        let good = backup(&w, &quiet).unwrap();
+        assert_eq!(st(&good), "complete");
+        let good_id = good.str_of("runId").unwrap();
+        // from now on one file can never be read: every run is incomplete
+        fs::write(d.join("locked.bin"), "x").unwrap();
+        crate::files::scan(&v, &pid).unwrap();
+        fault::set(&d.join("locked.bin"), "meta", std::io::ErrorKind::PermissionDenied);
+        for i in 0..6 {
+            bump(&d.join("maps/big.bin"), &format!("blob {i}"));
+            crate::files::scan(&v, &pid).unwrap();
+            age_objects(&root);
+            let r = backup(&w, &quiet).unwrap();
+            assert_eq!(st(&r), "incomplete");
+        }
+        fault::clear();
+        let runs = list_runs_in(&root);
+        assert_eq!(runs.len(), 4, "keep = 3, plus the last complete one");
+        assert!(runs.iter().any(|r| r.id == good_id), "the last complete backup is still there");
+        let listed = super::runs(&v, None).unwrap();
+        let g = listed.get("runs").unwrap().as_arr().unwrap().iter().find(|r| r.str_of("id").as_deref() == Some(good_id.as_str())).cloned().unwrap();
+        assert_eq!(g.str_of("keptBecause").as_deref(), Some("newest complete backup"));
+        assert_eq!(g.str_of("status").as_deref(), Some("complete"));
+        // and it can still be restored in full
+        assert_every_run_restorable(&root);
+        let m = read_manifest(&runs.iter().find(|r| r.id == good_id).unwrap().dir).unwrap();
+        for (_, sha, size, _) in manifest_files(&project_in(&m, &pid).unwrap()) {
+            assert!(have_object(&root, &sha, size));
+        }
+        // once a complete one exists again, the old one may go
+        let r = backup(&w, &quiet).unwrap();
+        assert_eq!(st(&r), "complete");
+        assert_eq!(list_runs_in(&root).len(), 3);
+        assert!(!list_runs_in(&root).iter().any(|r| r.id == good_id));
+    }
+
+    #[test]
+    fn pruning_keeps_objects_shared_with_kept_backups() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        let root = root_of(&drive);
+        // the first backup holds big.bin; later ones can't read it and carry
+        // that same object forward, long after the first backup is pruned
+        backup(&w, &quiet).unwrap();
+        let (big_sha, _) = row_of(&drive, &pid, "maps/big.bin").unwrap();
+        for i in 0..6 {
+            bump(&d.join("main.gsc"), &format!("edit {i}\n"));
+            crate::files::scan(&v, &pid).unwrap();
+            fault::set(&d.join("maps/big.bin"), "meta", std::io::ErrorKind::PermissionDenied);
+            age_objects(&root);
+            let r = backup(&w, &quiet).unwrap();
+            fault::clear();
+            assert_eq!(st(&r), "warnings");
+        }
+        // pruned down, objects collected, but the shared one stays
+        assert!(list_runs_in(&root).len() <= 4);
+        assert!(have_object(&root, &big_sha, 300_000), "carried object kept");
+        assert_eq!(row_of(&drive, &pid, "maps/big.bin").unwrap().0, big_sha);
+        assert_every_run_restorable(&root);
+        assert!(ok(&verify(&w, &quiet).unwrap()));
+    }
+
+    #[test]
+    fn verified_backup_is_protected_too() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        let root = root_of(&drive);
+        backup(&w, &quiet).unwrap();
+        assert!(ok(&verify(&w, &quiet).unwrap()));
+        let checked = list_runs_in(&root)[0].id.clone();
+        for i in 0..5 {
+            bump(&d.join("main.gsc"), &format!("edit {i}\n"));
+            crate::files::scan(&v, &pid).unwrap();
+            backup(&w, &quiet).unwrap();
+        }
+        // all complete: the checked one is the only extra
+        let runs = list_runs_in(&root);
+        assert_eq!(runs.len(), 4);
+        assert!(runs.iter().any(|r| r.id == checked));
+    }
+
+    #[test]
+    fn intentional_deletions_still_age_out() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        fs::remove_file(d.join("maps/big.bin")).unwrap();
+        crate::files::scan(&v, &pid).unwrap(); // Mothball records it as deleted
+        for i in 0..4 {
+            bump(&d.join("main.gsc"), &format!("edit {i}\n"));
+            crate::files::scan(&v, &pid).unwrap();
+            let r = backup(&w, &quiet).unwrap();
+            assert_eq!(st(&r), "complete", "a recorded deletion isn't a problem");
+            assert_eq!(r.get("deletedCount").and_then(|x| x.as_i64()), Some(0), "nor reported again");
+        }
+        for r in list_runs_in(&root_of(&drive)) {
+            let m = read_manifest(&r.dir).unwrap();
+            assert!(!manifest_files(&project_in(&m, &pid).unwrap()).iter().any(|f| f.0 == "maps/big.bin"), "deleted file not carried");
+        }
+    }
+
+    #[test]
+    fn crash_while_pruning_leaves_no_half_backup() {
+        let (_t, v, _d, _pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        let root = root_of(&drive);
+        // a prune was cut off after renaming a run, halfway through deleting it
+        let half = root.join("runs").join(".2020-01-01-x.deleting");
+        fs::create_dir_all(&half).unwrap();
+        fs::write(half.join("manifest.json"), "{").unwrap();
+        assert_eq!(list_runs_in(&root).len(), 1, "never listed as a backup");
+        assert!(referenced(&root).is_some(), "and doesn't block collecting");
+        backup(&w, &quiet).unwrap();
+        assert!(!half.exists(), "finished next time");
+    }
+
+    #[test]
+    fn not_enough_space_fails_early_and_keeps_existing_backups() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        bump(&d.join("maps/big.bin"), &"z".repeat(1000));
+        crate::files::scan(&v, &pid).unwrap();
+        TEST_FREE.with(|f| f.set(Some(1000)));
+        let r = backup(&w, &quiet).unwrap();
+        TEST_FREE.with(|f| f.set(None));
+        assert!(!ok(&r));
+        assert_eq!(st(&r), "noSpace");
+        let e = r.str_of("error").unwrap();
+        assert!(e.contains("Not enough space") && e.contains("keep fewer backups") && e.contains("left as they are"), "{e}");
+        assert_eq!(list_runs_in(&root_of(&drive)).len(), 1, "the existing backup is untouched");
+        assert_eq!(status(&v).unwrap().str_of("state").as_deref(), Some("noSpace"));
+        assert!(status(&v).unwrap().get("lastComplete").and_then(|x| x.as_i64()).is_some(), "last complete backup still shown");
+    }
+
+    #[test]
+    fn backups_from_before_this_version_still_work() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        // make it look like a 0.15 run: no status, 4-element rows, no problems.json
+        let root = root_of(&drive);
+        let run = list_runs_in(&root).remove(0);
+        let mut sm = run.summary.clone();
+        sm.remove("status");
+        atomic_write(&run.dir.join("summary.json"), sm.to_string().as_bytes()).unwrap();
+        let _ = fs::remove_file(run.dir.join("problems.json"));
+        assert!(run_complete(&sm), "a pre-0.16 run with no carried project counts as complete");
+        // later runs carry from it, and restore from it works
+        fault::set(&d.join("main.gsc"), "meta", std::io::ErrorKind::PermissionDenied);
+        bump(&d.join("main.gsc"), "x\n");
+        let r = backup(&w, &quiet).unwrap();
+        fault::clear();
+        assert_eq!(st(&r), "warnings");
+        assert_eq!(row_of(&drive, &pid, "main.gsc").unwrap().1, sm.get("createdAt").and_then(|x| x.as_i64()));
+        let pv = restore_preview(&v, None, &run.id, &pid).unwrap();
+        assert!(pv.get("differs").and_then(|x| x.as_i64()).is_some());
     }
 }

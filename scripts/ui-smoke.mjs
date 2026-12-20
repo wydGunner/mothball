@@ -1354,6 +1354,8 @@ await step('Backup drive: first backup, restore a deleted file, find it from Res
   await card.getByText(/project files and \d+ saved versions/).waitFor({ timeout: 60000 });
   await card.getByText('just now').first().waitFor();
   if (!existsSync(join(drive, 'Mothball Backup', 'README.txt'))) throw new Error('no backup on the drive');
+  await card.locator('.badge').filter({ hasText: /^Completed$/ }).waitFor();
+  await card.getByText('Last complete').waitFor();
   if (shots) await card.screenshot({ path: join(shots, 'x-backup-drive.png') });
   await toastGone();
 
@@ -1379,6 +1381,26 @@ await step('Backup drive: first backup, restore a deleted file, find it from Res
   await rc.getByRole('button', { name: 'Show backups' }).click();
   await rc.locator('tr').first().getByText(/project\(s\)/).waitFor();
   await toastGone();
+
+  // a project folder that can't be reached: its files are kept from the
+  // earlier backup, and the card says so instead of just "OK"
+  await page.locator('.set-link').filter({ hasText: 'Backups' }).click();
+  renameSync(deskCat, deskCat + '-unplugged');
+  try {
+    await card.getByRole('button', { name: 'Back up now' }).click();
+    await card.locator('.badge').filter({ hasText: 'Completed with warnings' }).waitFor({ timeout: 60000 });
+    await card.getByText('Last attempt').waitFor();
+    await card.getByRole('button', { name: /1 item not backed up as they are now: 1 kept from an earlier backup/ }).click();
+    const issue = card.locator('.drive-issue').filter({ hasText: 'Desk Cat' });
+    await issue.getByText(/Not reachable/).waitFor();
+    await issue.getByText(/Copy from .* kept/).waitFor();
+    await card.getByText(/Reconnect the drive or network folder/).waitFor();
+    if (shots) await card.screenshot({ path: join(shots, 'x-backup-drive-warnings.png') });
+    await card.getByRole('button', { name: 'Backups on this drive' }).click();
+    await card.locator('tr').first().locator('.badge').filter({ hasText: 'older copies' }).waitFor();
+  } finally { renameSync(deskCat + '-unplugged', deskCat); }
+  await card.getByRole('button', { name: 'Back up now' }).click();
+  await card.locator('.badge').filter({ hasText: /^Completed$/ }).waitFor({ timeout: 60000 });
 });
 
 await step('Tabs "+": open another project in a tab; header folds; path menu', async () => {

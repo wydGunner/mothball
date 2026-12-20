@@ -60,3 +60,38 @@ Restore it as above and use the previous app version.
 
 Nothing is marked missing while the root is unreachable. Reconnect the drive
 (same letter) and click *Retry*, or use *Re-link folder…* if the path changed.
+
+## The backup drive says "Completed with warnings", "Incomplete" or "Interrupted"
+
+Open Settings → Backups → Backup drive and expand the list under the status.
+Each entry names the project, the file, what went wrong and what the backup
+did instead.
+
+* **"Copy from <date> kept"**: the file couldn't be read this time, so the
+  backup keeps its last good copy from that date. Your data is protected, but
+  that copy is older than the file on disk. Fix the cause and press
+  *Back up now*.
+* **"No copy in this backup"**: the file couldn't be read and no earlier
+  backup has it. The backup is *Incomplete*. Earlier backups are not removed
+  because of it: the newest complete backup is always kept (it shows "kept:
+  newest complete backup" in the list of backups on the drive).
+* **Not reachable**: reconnect the drive or network folder the project is on.
+* **Access denied / Locked**: close programs that have the file open; check
+  you can open the file yourself.
+* **Only in OneDrive**: right-click the file or folder → *Always keep on this
+  device*.
+* **Damaged on this PC**: a saved version doesn't match its checksum. Run
+  *Check every file* and keep the drive's older backups until it's resolved.
+
+Every entry is also in `problems.json` inside that backup's folder
+(`Mothball Backup/runs/<backup>/`).
+
+**Interrupted** means Mothball closed while a backup was running. Nothing
+half-written is ever used as a backup; the next backup cleans it up and
+starts over.
+
+**Not enough space** is checked before copying. Mothball first removes
+backups beyond your *Keep* setting (never the newest complete or newest
+checked one), and if that isn't enough it stops and says how much is needed.
+Free space on the drive, lower *Keep*, or use a bigger drive. Don't delete
+files inside `Mothball Backup` by hand.

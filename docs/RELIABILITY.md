@@ -1,0 +1,210 @@
+# Reliability program
+
+Goal: Mothball should be safe to trust with years of irreplaceable work. This
+file tracks a focused, phase-by-phase pass over the parts that protect data.
+Each phase starts by checking the reported issues against the code, fixes
+only what is confirmed, and records what was tested and what is still open.
+
+| # | Phase | State |
+|---|-------|-------|
+| 1 | Backup reliability and retention | **Done** (local commit, not released) |
+| 2 | Backup verification and restore safety | Not started |
+| 3 | File change detection and deep scanning | Not started |
+| 4 | Performance and scalability | Not started |
+| 5 | Bambu Lab printer matching | Not started |
+| 6 | Code maintainability and refactoring | Not started |
+| 7 | Comprehensive regression and stress testing | Not started |
+| 8 | Documentation and GitHub presentation | Not started |
+
+---
+
+## Phase 1: Backup reliability and retention
+
+Scope: the backup drive (`crates/vault-core/src/drive.rs`) and the scheduled
+backups in Settings (`crates/vault-core/src/backup.rs`).
+
+### Issues checked
+
+| Reported issue | Found in the code? | Root cause |
+|---|---|---|
+| Files silently skipped when a metadata lookup fails | **Confirmed** | `drive.rs` treated *any* error from `metadata()` (permission denied, a locked file, a drive or network folder dropping out) as "deleted since the last scan" and left the file out of the backup without a word. |
+| A failed lookup could be taken as a deletion | **Confirmed** | Same line. If a project's drive was unplugged *during* a backup, every remaining file came back "not found" and was dropped as deleted. |
+| Unreadable files lose their last good backup | **Confirmed** | Files that couldn't be read (lookup, hash or copy failed) were left out of the new backup. Once enough newer backups existed, the last one that had them was pruned and their contents freed. |
+| Incomplete backups age out the last complete one | **Confirmed** | Pruning kept the newest N backups regardless of how complete they were. The same was true for scheduled backups in Settings. |
+| Pruning removes objects still referenced | **Not reproduced** | Objects were already only collected when no remaining backup (of any PC) listed them, and nothing was collected if any backup's lists couldn't be read. Kept as is; now covered by a test that includes carried-forward copies. |
+| Pruning isn't crash-safe | **Confirmed** | Old backups were deleted in place. A crash partway could leave a half-deleted backup still listed (its file list there, its database gone), and could stop unused files from ever being collected again. |
+| Interrupted backups not reported | **Confirmed (partly)** | The unfinished folder was never used and was cleaned up after 6 hours, so no data risk, but a backup cut short by Mothball closing left no trace in the UI. |
+| Insufficient disk space | **Confirmed (partly)** | A full drive was reported, but only after copying until it failed, and the advice to "keep fewer backups" couldn't work: old backups are only removed after a backup succeeds, which a full drive prevents. |
+| Saved versions / pictures skipped silently | **Confirmed** | Copying the history store treated any read error as "pruned since listed", and copying pictures/history metadata ignored unreadable files. |
+| Scheduled backups: skipped files reported as OK | **Confirmed** | The skipped list was in the backup's manifest, but the schedule's last result just said OK. |
+
+### What changed
+
+**No more silent omissions (backup drive).** Every project file is now one of:
+
+* **Backed up** as it is now.
+* **Deleted:** "not found" *and* the project folder is still there. Counted
+  and listed in the result ("deleted since Mothball last looked, still in
+  older backups"), not treated as a problem.
+* **A problem**, with the project, path, a kind (`permission`, `locked`,
+  `unavailable`, `cloudOnly`, `io`, `temporary`, `changing`, `damaged`,
+  `missingOnDrive`, `unsafe`) and a reason in plain words. If an earlier
+  backup has a copy of the file (and that copy is still on the drive, the
+  right size), the new backup keeps that copy, marked with the date it was
+  made. Otherwise the file has no copy in this backup and the backup is
+  **incomplete**.
+
+A failed lookup is never a deletion: anything but "not found", or "not found"
+after the project folder itself went away, is a problem. On Windows, sharing
+and lock violations (error 32/33) and device/network errors (21, 53, 59, 64,
+67, 1231) get their own wording.
+
+Saved versions, snapshot/history metadata and pictures that can't be read are
+reported too. A saved version whose content doesn't match its checksum on
+this PC is reported as damaged instead of being taken for "already pruned".
+
+**Backup status.** Each backup now has a status:
+
+* `complete`: every file backed up as it is now.
+* `warnings`: every file has a copy, but some are older copies kept because
+  the file couldn't be read now (or a saved version/picture couldn't be
+  copied).
+* `incomplete`: at least one file has no copy at all in this backup.
+
+Failed runs record why: `driveMissing`, `noSpace` or `failed`. The UI shows
+one of: Completed, Completed with warnings, Incomplete, Interrupted, Waiting
+for drive, Not enough space, Failed.
+
+**Retention.** Pruning keeps the newest N (the Keep setting), and also always
+keeps:
+
+* the newest *complete* backup, so incomplete backups can never push out the
+  last good recovery point, and
+* the newest backup that passed "Check every file".
+
+That is at most two backups over the setting. Both are listed in the result
+and on the drive's backup list as "kept: newest complete backup" / "kept:
+newest backup checked file by file", and drop back under the normal rule as
+soon as a newer complete/checked backup exists. Backups from before this
+change have no status; they count as complete unless a whole project was
+carried over in them.
+
+Carried-forward rows point at objects from older backups. Those objects stay
+protected for as long as any kept backup lists them, even after the backup
+that first copied them is pruned.
+
+**Crash-safe pruning.** A backup is first renamed to `runs/.<id>.deleting`
+(one atomic step, after which it's no longer listed as a backup), then
+deleted. Leftovers are finished at the next prune. Scheduled backups in
+Settings are removed the same way (`.<name>.deleting`).
+
+**Interrupted backups.** A run is marked as started in Mothball's database.
+If Mothball closes or crashes mid-run, the card says "Interrupted", and the
+next backup removes that run's unfinished folder at once (instead of after 6
+hours) and starts over.
+
+**Disk space.** Before copying, Mothball estimates what the run will copy
+(objects not on the drive yet, plus the database) and checks free space
+(Windows: `GetDiskFreeSpaceExW`; 64-bit Linux: `statvfs`; elsewhere the
+check is skipped and a full drive is caught while copying, as before). If it
+won't fit with a 64 MB margin, it first removes backups beyond the Keep
+setting (never the protected ones), checks again, and if it still won't fit
+stops with how much is needed vs free, and what to do. Existing backups are
+left as they are.
+
+**Reporting.** The backup drive card shows the status, the last *complete*
+backup and the last *attempt* separately, carried-over projects, files
+deleted since the last scan, backups kept longer than the setting and why,
+and an expandable list of every problem (up to 200 in the app; all of them in
+`problems.json` inside that backup's folder on the drive), with fixes that
+match the kinds of problem found. The list of backups on the drive shows an
+"older copies" or "incomplete" badge, "checked" for verified ones, and why a
+backup is kept beyond the setting.
+
+**Scheduled backups (Settings).** Skipped project files now have a kind;
+files over the size limit you set are left out on purpose and don't count.
+The last result says "incomplete, N skipped" with the list on hover, and
+pruning keeps the newest complete automatic backup.
+
+### Formats
+
+All changes are additive; older Mothball versions can still read new backups,
+and new versions read old ones.
+
+* Manifest file rows: `[path, sha, size, mtime]` gains an optional 5th
+  element, the date of the older copy kept (`carriedFrom`). Older readers
+  ignore it.
+* `manifest.json` and `summary.json` gain `status`; `summary.json` gains
+  `noCopy`, `olderCopies`, `otherIssues`, and `verifiedAt` once checked.
+* New `problems.json` per run: every issue, plus deleted files.
+* Backup-drive state in the database (`meta.backup_drive_state`) gains
+  `running`, `lastComplete`, `lastInterrupted`. No schema change.
+* Scheduled backups: skipped entries gain `kind`.
+
+### Tests
+
+New tests in `drive.rs` (all run without touching real data, in temporary
+folders):
+
+| Test | Covers |
+|---|---|
+| `permission_denied_keeps_the_last_good_copy_and_says_so` | Permission denied: issue recorded with project/path/kind/reason, older copy kept with its original date through later runs, not counted as a deletion, `problems.json` written, back to complete once readable |
+| `unreadable_and_locked_files_are_reported_never_dropped` | A file that can be looked at but not read; a new unreadable file with no earlier copy makes the backup incomplete |
+| `real_permission_denied` | A real `chmod 000` file (skips itself when run as root; runs for real in CI) |
+| `a_missing_file_is_a_deletion_not_a_problem` | Missing files: counted as deleted, not carried, still in older backups |
+| `project_folder_disconnected_mid_backup_is_not_a_deletion` | Project folder unplugged halfway through a 102-file project: nothing treated as deleted, every file still in the new backup |
+| `interrupted_backup_is_reported_and_cleaned_up` | Mothball closing mid-run: reported as interrupted, unfinished folder removed, next run complete |
+| `repeated_incomplete_backups_never_push_out_the_last_complete_one` | 6 incomplete runs with Keep = 3: the last complete backup stays, restorable, and goes once a new complete one exists |
+| `pruning_keeps_objects_shared_with_kept_backups` | An object carried forward long after its original backup was pruned and objects were collected |
+| `verified_backup_is_protected_too` | The newest checked backup is kept beyond the setting |
+| `intentional_deletions_still_age_out` | Files deleted and rescanned aren't carried or reported again |
+| `crash_while_pruning_leaves_no_half_backup` | A half-deleted backup is never listed, doesn't block collecting, and is finished next time |
+| `not_enough_space_fails_early_and_keeps_existing_backups` | Not enough space: stops before copying, actionable message, existing backups untouched, last complete still shown |
+| `backups_from_before_this_version_still_work` | A 0.15-style backup (no status, 4-element rows) is read, carried from, and restorable |
+
+And in `backup.rs`: `scheduled_retention_keeps_the_last_complete_backup`.
+
+To check the tests catch the bugs, the old behavior was put back temporarily:
+treating every lookup error as a deletion made 6 of the new tests fail, and
+keeping only the newest N made the retention test fail. Restored afterwards.
+
+Permission and lock errors are injected through a small test-only hook
+(`drive::fault`) because the test machine runs as root, where `chmod` can't
+deny access; the real `chmod` test covers the genuine path on CI.
+
+### Results (Dec 20, 2026, Linux)
+
+* `cargo test` (vault-core): **121 passed**, 0 failed, 1 ignored (unchanged).
+* `tsc -p ui --noEmit`: passes.
+* UI test (`scripts/ui-smoke.mjs`): **all steps pass**, including a new part of
+  the backup drive step: a project folder unplugged, backup shows "Completed
+  with warnings", the issue list says "Not reachable" with the date of the
+  copy kept, the drive's backup list shows "older copies", and it's back to
+  "Completed" once reconnected.
+* Stress test: seed 1 and seed 2 at 1500 rounds (6,518 and 5,244 checks,
+  including 17 and 20 backup drive + restore rounds) and the crash test
+  (15 kills): **all passed**.
+
+### Remaining concerns
+
+* **Not verified on Windows yet.** The Windows-specific parts (lock and
+  network error codes, `GetDiskFreeSpaceExW`) are compiled only on Windows,
+  so they have not been built or run here. CI's Windows job will compile
+  them when this is pushed; a real locked file and a real unplugged USB
+  drive still need a manual test.
+* **Free-space check** is skipped on macOS and 32-bit systems (a full drive
+  is still caught while copying). The estimate counts every file whose cached
+  checksum isn't on the drive yet, so it can overestimate for files that
+  changed into content the drive already has.
+* **Files Mothball hasn't seen yet** (added since the last scan) aren't in the
+  backup's file list. That's change detection, Phase 3.
+* **Carried-forward copies are only as current as the last good read.** The UI
+  says so, with dates, but a file unreadable for months keeps a months-old
+  copy.
+* **Two extra backups at most** may be kept beyond the setting. If the drive
+  is nearly full, the space check reports it instead of deleting a protected
+  backup.
+* **`npm ci` needs a lockfile.** The repository has no `package-lock.json`, so
+  UI dependency versions aren't pinned (noted for Phase 6).
+* Verification and restore safety (damaged objects, checking before restore,
+  free space before restore) are Phase 2.

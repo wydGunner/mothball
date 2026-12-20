@@ -148,13 +148,13 @@ pub fn create_opts(v: &Vault, dest: &Path, project_id: Option<&str>, o: Opts) ->
             if o.include_files {
                 let rootp = PathBuf::from(root);
                 if !rootp.is_dir() {
-                    skipped_files.push(Json::obj().with("project", pname.as_str()).with("path", "").with("reason", "project folder not reachable"));
+                    skipped_files.push(Json::obj().with("project", pname.as_str()).with("path", "").with("kind", "unavailable").with("reason", "project folder not reachable"));
                 } else {
                     let mut n = 0i64;
                     for f in v.db.query("SELECT rel_path, size, sha256 FROM files WHERE project_id=? AND state='present' ORDER BY rel_path", p![id.clone()])? {
                         let rel = f.s("rel_path");
                         if f.i("size") as f64 > o.max_file_mb * 1_048_576.0 {
-                            skipped_files.push(Json::obj().with("project", pname.as_str()).with("path", rel.as_str()).with("reason", format!("larger than {} MB", o.max_file_mb)));
+                            skipped_files.push(Json::obj().with("project", pname.as_str()).with("path", rel.as_str()).with("kind", "tooLarge").with("reason", format!("larger than {} MB", o.max_file_mb)));
                             continue;
                         }
                         let src = safe_join(&rootp, &rel)?;
@@ -167,7 +167,12 @@ pub fn create_opts(v: &Vault, dest: &Path, project_id: Option<&str>, o: Opts) ->
                                 n += 1;
                                 copied_bytes += b as i64;
                             }
-                            Err(e) => skipped_files.push(Json::obj().with("project", pname.as_str()).with("path", rel.as_str()).with("reason", e.to_string())),
+                            // gone since the last scan: deleted, not a problem
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound && rootp.is_dir() && !src.exists() => {}
+                            Err(e) => {
+                                let kind = if e.kind() == std::io::ErrorKind::PermissionDenied { "permission" } else if rootp.is_dir() { "io" } else { "unavailable" };
+                                skipped_files.push(Json::obj().with("project", pname.as_str()).with("path", rel.as_str()).with("kind", kind).with("reason", e.to_string()))
+                            }
                         }
                     }
                     copied_files += n;
@@ -624,7 +629,15 @@ pub fn run_due(v: &Vault, force: bool) -> DbResult<Json> {
             if keep > 0 {
                 removed = prune_auto(&dest, keep as usize);
             }
-            Json::obj().with("ok", true).with("path", r.get("path").cloned().unwrap_or(Json::Null)).with("removedOld", removed.len() as i64)
+            let skipped = r.get("skipped").and_then(|x| x.as_arr()).cloned().unwrap_or_default();
+            let missing = skipped.iter().filter(|x| x.str_of("kind").as_deref() != Some("tooLarge")).count();
+            Json::obj()
+                .with("ok", true)
+                .with("status", if missing == 0 { "complete" } else { "incomplete" })
+                .with("path", r.get("path").cloned().unwrap_or(Json::Null))
+                .with("skippedCount", skipped.len())
+                .with("skipped", Json::Arr(skipped.into_iter().take(50).collect()))
+                .with("removedOld", removed.len() as i64)
         }
         Err(e) => Json::obj().with("ok", false).with("error", e.as_str()),
     };
@@ -639,23 +652,45 @@ pub fn run_due(v: &Vault, force: bool) -> DbResult<Json> {
 /// Deletes the oldest automatic backups beyond `keep`. Only touches entries
 /// named Mothball-backup-…-auto (or ProjectVault-backup-…-auto, made before
 /// the rename) whose manifest says they're automatic.
+///
+/// The newest complete one (no project files skipped) is always kept, so a
+/// run of backups made while a project folder was unreachable can't push out
+/// the last one that has its files. A backup is renamed out of the way
+/// before it's deleted, so a crash never leaves a half-deleted backup that
+/// still looks like one; leftovers are finished next time.
 fn prune_auto(dest: &Path, keep: usize) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(dest) else { return vec![] };
-    let mut autos: Vec<(String, PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            let stem = name.trim_end_matches(".zip");
-            ((name.starts_with("Mothball-backup-") || name.starts_with("ProjectVault-backup-")) && stem.trim_end_matches('_').ends_with("-auto")).then(|| (name, e.path()))
-        })
-        .filter(|(_, p)| Src::open(p).and_then(|mut s| s.manifest()).map(|m| m.get("automatic").and_then(|x| x.as_bool()).unwrap_or(false)).unwrap_or(false))
-        .collect();
-    autos.sort();
-    let n = autos.len().saturating_sub(keep);
+    let mut autos: Vec<(String, PathBuf, bool)> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') && name.ends_with(".deleting") && (name.contains("Mothball-backup-") || name.contains("ProjectVault-backup-")) {
+            let p = e.path();
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            continue;
+        }
+        let stem = name.trim_end_matches(".zip");
+        if !((name.starts_with("Mothball-backup-") || name.starts_with("ProjectVault-backup-")) && stem.trim_end_matches('_').ends_with("-auto")) {
+            continue;
+        }
+        let Ok(m) = Src::open(&e.path()).and_then(|mut s| s.manifest()) else { continue };
+        if !m.get("automatic").and_then(|x| x.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        // files left out on purpose (over the size limit) don't count
+        let complete = m.get("skippedProjectFiles").and_then(|x| x.as_arr()).map(|a| a.iter().all(|x| x.str_of("kind").as_deref() == Some("tooLarge") || x.str_of("reason").map(|r| r.starts_with("larger than")).unwrap_or(false))).unwrap_or(true);
+        autos.push((name, e.path(), complete));
+    }
+    autos.sort_by(|a, b| a.0.cmp(&b.0));
+    let protect = autos.iter().rposition(|a| a.2);
+    let n = autos.len().saturating_sub(keep.max(1));
     let mut removed = Vec::new();
-    for (name, p) in autos.into_iter().take(n) {
-        let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
-        if r.is_ok() {
+    for (i, (name, p, _)) in autos.into_iter().enumerate().take(n) {
+        if Some(i) == protect {
+            continue;
+        }
+        let gone = dest.join(format!(".{name}.deleting"));
+        if std::fs::rename(&p, &gone).is_ok() {
+            let _ = if gone.is_dir() { std::fs::remove_dir_all(&gone) } else { std::fs::remove_file(&gone) };
             removed.push(name);
         }
     }
@@ -748,5 +783,32 @@ mod tests {
         assert_eq!(v2.db.scalar_i64("SELECT count(*) FROM notes WHERE title='Added after backup'", p![]).unwrap(), 0);
         assert!(std::fs::read_dir(data_dir.join("backups")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("before-restore-")));
     }
-}
 
+    #[test]
+    fn scheduled_retention_keeps_the_last_complete_backup() {
+        let (t, v) = vault();
+        let d = t.path().join("proj");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.gsc"), "init() {}").unwrap();
+        let pid = crate::projects::create(&v, crate::projects::NewProject { name: "OMEN".into(), description: "".into(), category: "software".into(), status: "".into(), link_path: Some(d.clone()), module: Json::obj() }).unwrap().str_of("id").unwrap();
+        crate::files::scan(&v, &pid).unwrap();
+        let dest = t.path().join("bk");
+        std::fs::create_dir_all(&dest).unwrap();
+        schedule_set(&v, &Json::obj().with("enabled", true).with("dest", dest.to_string_lossy().to_string()).with("keep", 2).with("zip", false).with("includeFiles", true)).unwrap();
+        let first = run_due(&v, true).unwrap();
+        assert_eq!(first.get("result").unwrap().str_of("status").as_deref(), Some("complete"));
+        let good = std::path::Path::new(&first.get("result").unwrap().str_of("path").unwrap()).file_name().unwrap().to_string_lossy().to_string();
+        // the project folder is unplugged for a while: every backup lacks its files
+        std::fs::rename(&d, d.with_file_name("proj-away")).unwrap();
+        for _ in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(1100)); // distinct names
+            let r = run_due(&v, true).unwrap();
+            assert_eq!(r.get("result").unwrap().str_of("status").as_deref(), Some("incomplete"), "{}", r.pretty());
+            assert!(r.get("result").unwrap().get("skippedCount").and_then(|x| x.as_i64()).unwrap() > 0);
+        }
+        let names: Vec<String> = std::fs::read_dir(&dest).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert!(names.contains(&good), "the last backup with the project's files is kept: {names:?}");
+        assert_eq!(names.iter().filter(|n| n.contains("-auto") && !n.starts_with('.')).count(), 3, "keep = 2, plus the complete one: {names:?}");
+        assert!(!names.iter().any(|n| n.ends_with(".deleting")));
+    }
+}

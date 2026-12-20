@@ -1001,3 +1001,8 @@ button.ov2-card:focus-visible { outline: 2px solid var(--accent); outline-offset
 .partbar-n { color: var(--fg2); font-weight: 600; flex: none; }
 .partbar .btn.sm { height: 24px; }
 .input.sm { height: 26px; padding: 2px 8px; font-size: 12.5px; }
+
+/* backup drive: files not backed up as they are now */
+.drive-issues { margin-top: 6px; padding: 8px 10px; background: var(--bg1); border: 1px solid var(--line); border-radius: 8px; max-height: 260px; overflow: auto; }
+.drive-issue { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.6fr) auto; gap: 10px; padding: 3px 0; }
+.drive-issue > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

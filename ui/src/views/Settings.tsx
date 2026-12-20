@@ -266,7 +266,7 @@ function ScheduleCard() {
       <div className="row">
         <button className="btn primary" onClick={() => save({ dest: s.dest, everyDays: s.everyDays, keep: s.keep, includeFiles: s.includeFiles, zip: s.zip })}>Save schedule</button>
         <button className="btn" disabled={!s.dest} onClick={runNow} title="Make a scheduled backup right away (counts toward Keep)">Run now</button>
-        <span className="small dim right">{s.lastRun ? <>Last run {dateTime(s.lastRun)}: {s.lastResult?.ok ? 'OK' : <span style={{ color: 'var(--bad)' }}>failed: {s.lastResult?.error}</span>}</> : 'Never run'}{s.enabled && s.nextRun ? ` · next ${dateTime(s.nextRun)}` : ''}</span>
+        <span className="small dim right">{s.lastRun ? <>Last run {dateTime(s.lastRun)}: {s.lastResult?.ok ? (s.lastResult.status === 'incomplete' ? <span style={{ color: 'var(--bad)' }} title={(s.lastResult.skipped || []).map((x: any) => `${x.project}/${x.path}: ${x.reason}`).join('\n')}>incomplete, {s.lastResult.skippedCount} skipped</span> : 'OK') : <span style={{ color: 'var(--bad)' }}>failed: {s.lastResult?.error}</span>}</> : 'Never run'}{s.enabled && s.nextRun ? ` · next ${dateTime(s.nextRun)}` : ''}</span>
       </div>
     </div>
   );

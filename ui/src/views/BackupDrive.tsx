@@ -45,6 +45,56 @@ function Running({ r }: { r: any }) {
   );
 }
 
+/** One line for the state of backups: what happened, in plain words. */
+const STATE: Record<string, { label: string; tone: 'ok' | 'warn' | 'bad' }> = {
+  completed: { label: 'Completed', tone: 'ok' },
+  completedWithWarnings: { label: 'Completed with warnings', tone: 'warn' },
+  incomplete: { label: 'Incomplete', tone: 'bad' },
+  interrupted: { label: 'Interrupted', tone: 'bad' },
+  waitingForDrive: { label: 'Waiting for drive', tone: 'warn' },
+  noSpace: { label: 'Not enough space', tone: 'bad' },
+  failed: { label: 'Failed', tone: 'bad' },
+};
+const RUN_STATUS: Record<string, { label: string; tone: string; tip: string }> = {
+  warnings: { label: 'older copies', tone: 'warn', tip: 'Some files couldn\'t be read, so this backup keeps their copies from an earlier one' },
+  incomplete: { label: 'incomplete', tone: 'bad', tip: 'Some files couldn\'t be backed up and had no earlier copy' },
+};
+const KIND: Record<string, string> = {
+  permission: 'Access denied', locked: 'Locked', unavailable: 'Not reachable', cloudOnly: 'Only in OneDrive', io: 'Read error',
+  temporary: 'Temporary error', changing: 'Kept changing', damaged: 'Damaged on this PC', missingOnDrive: 'Missing on the drive', unsafe: 'Unsafe path',
+};
+
+/** Files the last backup couldn't back up as they are now, and what it did instead. */
+function Issues({ last }: { last: any }) {
+  const [open, setOpen] = useState(false);
+  const list: any[] = last.issues || [];
+  if (!list.length) return null;
+  const older = last.olderCopyCount || 0, none = last.noCopyCount || 0, other = last.otherIssueCount || 0;
+  const parts = [none && `${none} with no copy in this backup`, older && `${older} kept from an earlier backup`, other && `${other} other`].filter(Boolean);
+  const kinds = new Set(list.map((i) => i.kind));
+  const tips = [
+    kinds.has('unavailable') && 'Reconnect the drive or network folder the project is on.',
+    (kinds.has('permission') || kinds.has('locked') || kinds.has('io') || kinds.has('changing') || kinds.has('temporary')) && 'Close programs that have these files open and check you can open them.',
+    kinds.has('cloudOnly') && 'For files only in OneDrive, choose “Always keep on this device”.',
+    kinds.has('damaged') && 'A saved version is damaged on this PC; run Check every file, and keep the backup drive’s older backups.',
+  ].filter(Boolean);
+  return (
+    <div className="small" style={{ margin: '0 0 10px' }}>
+      <button className="linklike small" onClick={() => setOpen((o) => !o)}>{open ? <LuChevronDown /> : <LuChevronRight />} {last.issueCount === 1 ? '1 item' : `${last.issueCount} items`} not backed up as they are now: {parts.join(', ')}</button>
+      {open && <div className="drive-issues">
+        {list.map((i, k) => (
+          <div key={k} className="drive-issue">
+            <span className="mono" title={`${i.project ? `${i.project}/` : ''}${i.path}`}>{i.project ? (i.path ? `${i.project}/${i.path}` : `${i.project} (whole project)`) : i.path}</span>
+            <span className="dim" title={i.reason}>{KIND[i.kind] || i.kind}: {i.reason}</span>
+            <span className={i.carriedFrom ? 'dim' : 'bad-text'}>{i.carriedFrom ? `Copy from ${dateTime(i.carriedFrom)} kept` : 'No copy in this backup'}</span>
+          </div>))}
+        {last.issueCount > list.length && <div className="dim">and {last.issueCount - list.length} more (all listed in problems.json inside this backup's folder on the drive)</div>}
+        <div className="dim" style={{ marginTop: 6 }}>{tips.join(' ')} Then press Back up now.</div>
+      </div>}
+    </div>
+  );
+}
+
 const EVERY: [number, string][] = [[1, 'Every hour'], [6, 'Every 6 hours'], [24, 'Every day'], [72, 'Every 3 days'], [168, 'Every week']];
 
 /** Warnings about a chosen folder: on the same drive as what it protects. */
@@ -115,17 +165,25 @@ export function BackupDriveCard({ nav }: { nav: Nav }) {
       </> : <>
         {running ? <Running r={running} />
           : !s.available ? <div className="alert warn small"><LuTriangleAlert /><div className="grow"><b>Waiting for the drive.</b> <span className="mono">{s.dest}</span> isn't connected. It'll back up as soon as you plug it in{s.lastOk ? ` (last backup ${ago(s.lastOk)})` : ''}.</div></div>
-          : last && !last.ok ? <div className="alert bad small"><LuTriangleAlert /><div className="grow"><b>The last backup didn't finish.</b> {last.error}</div></div>
+          : s.state === 'interrupted' ? <div className="alert bad small"><LuTriangleAlert /><div className="grow"><b>The last backup was interrupted</b> (Mothball closed while it ran). Nothing half-written is used; it starts over at the next backup.</div></div>
+          : last && !last.ok ? <div className="alert bad small"><LuTriangleAlert /><div className="grow"><b>{s.state === 'noSpace' ? 'Not enough space on the backup drive.' : 'The last backup didn\'t finish.'}</b> {last.error}</div></div>
+          : last?.status === 'incomplete' ? <div className="alert bad small"><LuTriangleAlert /><div className="grow"><b>The last backup is incomplete.</b> Some files couldn't be read and have no earlier copy on the drive. See the list below.</div></div>
           : null}
         {!running && <div className="kv small" style={{ margin: '6px 0 10px' }}>
           <span>Drive</span><span className="mono">{s.dest}</span>
-          <span>Last backup</span><span>{s.lastOk ? <>{ago(s.lastOk)} <span className="dim">({dateTime(s.lastOk)})</span></> : 'Not yet'}</span>
+          {STATE[s.state] && <><span>Status</span><span><span className={`badge ${STATE[s.state].tone}`}>{STATE[s.state].label}</span></span></>}
+          <span>Last complete</span><span>{s.lastComplete ? <>{ago(s.lastComplete)} <span className="dim">({dateTime(s.lastComplete)})</span></> : <span className="dim">Not yet: no backup has had every file</span>}</span>
+          {s.lastRun && s.lastRun !== s.lastComplete && <><span>Last attempt</span><span>{ago(s.lastRun)} <span className="dim">({dateTime(s.lastRun)})</span>{last ? ` · ${last.ok ? (last.status === 'warnings' ? 'completed with warnings' : last.status === 'incomplete' ? 'incomplete' : 'completed') : 'failed'}` : ''}</span></>}
           {last?.ok && <><span>Contains</span><span>{last.files.toLocaleString()} project files and {last.historyItems.toLocaleString()} saved versions{last.newFiles + last.newHistoryItems > 0 ? <span className="dim"> · last run copied {(last.newFiles + last.newHistoryItems).toLocaleString()} new ({bytes(last.bytesCopied)})</span> : <span className="dim"> · nothing new last time</span>}</span></>}
-          {last?.ok && last.carriedOver?.length > 0 && <><span>Not reachable</span><span>{last.carriedOver.join(', ')} (kept from the previous backup)</span></>}
-          {last?.ok && last.skippedCount > 0 && <><span>Skipped</span><span title={last.skipped.map((x: any) => `${x.project}/${x.path}: ${x.reason}`).join('\n')}>{last.skippedCount} file(s): {last.skipped[0]?.reason}{last.skippedCount > 1 ? '…' : ''}</span></>}
+          {last?.ok && last.carriedOver?.length > 0 && <><span>Not reachable</span><span>{last.carriedOver.join(', ')} (kept from earlier backups)</span></>}
+          {last?.ok && !last.issues && last.skippedCount > 0 && <><span>Skipped</span><span title={last.skipped.map((x: any) => `${x.project}/${x.path}: ${x.reason}`).join('\n')}>{last.skippedCount} file(s): {last.skipped[0]?.reason}{last.skippedCount > 1 ? '…' : ''}</span></>}
+          {last?.ok && last.deletedCount > 0 && <><span>Deleted</span><span title={(last.deleted || []).map((x: any) => `${x.project}/${x.path}`).join('\n')}>{last.deletedCount} file(s) deleted since Mothball last looked, so not in this backup <span className="dim">(still in older ones)</span></span></>}
+          {last?.ok && last.keptExtra?.length > 0 && <><span>Kept longer</span><span title="Kept beyond the Keep setting so there's always a good one to go back to; removed once a newer one replaces it">{last.keptExtra.map((k: any) => `${dateTime(k.createdAt)} (${k.reason})`).join(', ')}</span></>}
           {s.available && s.nextRun && <><span>Next</span><span>{s.nextRun <= Date.now() ? 'Soon' : dateTime(s.nextRun)}</span></>}
+          {s.interrupted && s.state !== 'interrupted' && <><span>Interrupted</span><span className="dim">A backup was cut short {ago(s.interrupted)}; a newer one replaced it</span></>}
           {s.lastVerify && <><span>Last full check</span><span>{ago(s.lastVerify.at)}: {s.lastVerify.ok ? `all ${s.lastVerify.checked.toLocaleString()} files OK` : <span style={{ color: 'var(--bad)' }}>{s.lastVerify.damaged} damaged file(s) removed; the next backup copies them again</span>}</span></>}
         </div>}
+        {!running && last?.ok && <Issues last={last} />}
         <div className="row">
           <button className="btn primary" disabled={!!running || !s.available} onClick={() => run('drive.runNow')}>Back up now</button>
           <button className="btn" disabled={!!running || !s.available} title="Read back every file in the newest backup and check it. Slow on big backups" onClick={() => run('drive.verify')}>Check every file</button>
@@ -138,7 +196,7 @@ export function BackupDriveCard({ nav }: { nav: Nav }) {
                 {EVERY.map(([h, l]) => <option key={h} value={h}>{l}</option>)}
               </select></div>
             <div className="field"><label>Keep</label>
-              <select className="input" title="Older backups are removed; files only they had are freed" value={s.keep} onChange={(e) => save({ keep: Number(e.target.value) })}>
+              <select className="input" title="Older backups are removed; files only they had are freed. The newest complete backup and the newest checked one are always kept too, even if older" value={s.keep} onChange={(e) => save({ keep: Number(e.target.value) })}>
                 {[7, 14, 30, 60, 120].map((n) => <option key={n} value={n}>Newest {n} backups</option>)}
               </select></div>
           </div>
@@ -174,7 +232,10 @@ function RunList({ nav, dest }: { nav: Nav; dest?: string }) {
     <>
       <table className="list" style={{ marginTop: 8 }}><tbody>{runs.data.runs.map((r: any) => (
         <tr key={r.id}>
-          <td>{dateTime(r.createdAt)} <span className="dim small">{ago(r.createdAt)}</span>{!r.mine && <span className="badge" style={{ marginLeft: 6 }} title="Made by Mothball on another PC, or before a reinstall">other PC</span>}</td>
+          <td>{dateTime(r.createdAt)} <span className="dim small">{ago(r.createdAt)}</span>{!r.mine && <span className="badge" style={{ marginLeft: 6 }} title="Made by Mothball on another PC, or before a reinstall">other PC</span>}
+            {RUN_STATUS[r.status] && <span className={`badge ${RUN_STATUS[r.status].tone}`} style={{ marginLeft: 6 }} title={RUN_STATUS[r.status].tip}>{RUN_STATUS[r.status].label}</span>}
+            {r.verifiedAt && <span className="badge ok" style={{ marginLeft: 6 }} title={`Every file read back and checked ${dateTime(r.verifiedAt)}`}>checked</span>}
+            {r.keptBecause && <span className="badge" style={{ marginLeft: 6 }} title="Kept beyond the Keep setting so there's always a good one to go back to">kept: {r.keptBecause}</span>}</td>
           <td className="small dim">{r.projects.length} project(s) · {r.files.toLocaleString()} files · {bytes(r.bytes)}</td>
           <td style={{ textAlign: 'right' }}><button className="btn sm" onClick={() => setOpen(r)}><LuArchiveRestore /> Restore…</button></td>
         </tr>))}</tbody></table>
