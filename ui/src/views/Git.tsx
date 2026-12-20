@@ -47,7 +47,7 @@ export function GitTab({ ctx }: { ctx: ProjectCtx }) {
       {info.data?.gitAvailable === false
         ? <p style={{ maxWidth: 560 }}>Install <b>Git for Windows</b> (git-scm.com), restart Mothball, and come back here to see history and push to GitHub.</p>
         : <>
-          <p style={{ maxWidth: 560 }}>Git keeps a full history of your project and lets you back it up to GitHub. Mothball already keeps its own file versions (see each file’s History), so this is optional — but it’s the way to put the project on GitHub.</p>
+          <p style={{ maxWidth: 560 }}>Git keeps a full history of your project and lets you back it up to GitHub. Mothball already keeps its own file versions (see each file’s History), so this is optional, but it’s the way to put the project on GitHub.</p>
           <InitButton ctx={ctx} onDone={info.reload} />
         </>}
     </Empty></div>
@@ -56,7 +56,7 @@ export function GitTab({ ctx }: { ctx: ProjectCtx }) {
   return (
     <div className="page" style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 380px', gap: 18, alignItems: 'start', maxWidth: 'none' }}>
       <div>
-        <div className="alert info" style={{ marginBottom: 12 }}><LuInfo /><div>History of your Git repository. Mothball only changes it when you commit, push or pull from the panel on the right — it never resets, rebases or force-pushes.</div></div>
+        <div className="alert info" style={{ marginBottom: 12 }}><LuInfo /><div>History of your Git repository. Mothball only changes it when you commit, push or pull from the panel on the right. It never resets, rebases or force-pushes.</div></div>
         <h2 style={{ marginBottom: 10 }}>History</h2>
         {(log.data || []).map((c) => (
           <div key={c.hash} className="card" style={{ marginBottom: 6 }}>
@@ -164,7 +164,7 @@ function SyncPanel({ ctx, info, status, onChanged }: { ctx: ProjectCtx; info: an
           <input className="input" placeholder="Your name" value={who.name} onChange={(e) => setWho({ ...who, name: e.target.value })} style={{ marginBottom: 6 }} />
           <input className="input" placeholder="you@example.com" value={who.email} onChange={(e) => setWho({ ...who, email: e.target.value })} style={{ marginBottom: 6 }} />
           <button className="btn" onClick={async () => { if (await act(() => call('git.setIdentity', { projectId: pid, ...who }))) identity.reload(); }}>Save</button>
-        </> : status.length === 0 ? <div className="small muted">Nothing to commit — everything is saved in Git.</div> : <>
+        </> : status.length === 0 ? <div className="small muted">Nothing to commit: everything is saved in Git.</div> : <>
           <div style={{ maxHeight: 180, overflow: 'auto', marginBottom: 8 }}>
             {status.map((s) => (
               <label key={s.path} className="row small" style={{ padding: '1px 0' }}>
@@ -212,7 +212,7 @@ function SyncPanel({ ctx, info, status, onChanged }: { ctx: ProjectCtx; info: an
             {gh.data?.installed && !gh.data.loggedIn && <> Run <code>gh auth login</code> once and Mothball can create repositories for you.</>}
           </p>}
           <div className="row"><input className="input mono" placeholder="https://github.com/you/repo.git" value={url} onChange={(e) => setUrl(e.target.value)} />
-            <button className="btn" disabled={!url.trim() || !!busy} onClick={async () => { if (await run('remote', () => call('git.setRemote', { projectId: pid, url }), 'Connected — now press Push')) setUrl(''); }}>Connect</button></div>
+            <button className="btn" disabled={!url.trim() || !!busy} onClick={async () => { if (await run('remote', () => call('git.setRemote', { projectId: pid, url }), 'Connected. Now press Push')) setUrl(''); }}>Connect</button></div>
         </>}
       </div>
     </>

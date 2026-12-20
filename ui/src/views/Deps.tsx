@@ -41,7 +41,7 @@ export function DepsBody({ projectId, deps, onChanged }: { projectId: string; de
   };
   return (
     <>
-      {!deps?.length && <p className="small muted" style={{ marginTop: 0 }}>Attach files this project needs to work that live outside it — like the modded DLL a mod only runs with. Mothball keeps a copy, checks the right one is in place, and puts it there when you Deploy or Launch.</p>}
+      {!deps?.length && <p className="small muted" style={{ marginTop: 0 }}>Attach files this project needs to work that live outside it, like the modded DLL a mod only runs with. Mothball keeps a copy, checks the right one is in place, and puts it there when you Deploy or Launch.</p>}
       {(deps || []).map((d) => (
         <div key={d.id} className="dep-row">
           <div className="row" style={{ gap: 8 }}>
@@ -58,7 +58,7 @@ export function DepsBody({ projectId, deps, onChanged }: { projectId: string; de
           </div>
           <div className="small" style={{ paddingLeft: 17 }}>
             <span className={d.state === 'installed' || d.state === 'kept' ? 'muted' : 'bad-text'}>{STATE[d.state]}{d.state === 'different' && d.inPlaceBelongsTo ? ` (${d.inPlaceBelongsTo})` : ''}</span>
-            {!d.stored && <span className="bad-text"> · Mothball’s copy is missing — attach the file again</span>}
+            {!d.stored && <span className="bad-text"> · Mothball’s copy is missing, attach the file again</span>}
             {d.placeAt && <div className="mono dim" style={{ wordBreak: 'break-all' }}>{d.placeAt}</div>}
             <div className="dim">{d.fileName} · {bytes(d.size)} · <span className="mono" title={d.sha256}>{d.sha256.slice(0, 12)}</span></div>
             {d.note && <div className="muted" style={{ whiteSpace: 'pre-wrap' }}>{d.note}</div>}
@@ -109,7 +109,7 @@ function DepDialog({ projectId, dep, onClose, onSaved }: { projectId: string; de
       </div>}
       <div className="field"><label>Name</label><input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="iw4x.dll (modded)" /></div>
       <div className="field"><label>Where it has to be for the project to work</label>
-        <input className="input mono" value={placeAt} onChange={(e) => setPlaceAt(e.target.value)} placeholder="D:\Games\MW2\iw4x.dll — leave empty to just keep it" />
+        <input className="input mono" value={placeAt} onChange={(e) => setPlaceAt(e.target.value)} placeholder="D:\Games\MW2\iw4x.dll (leave empty to just keep it)" />
         <div className="small dim" style={{ marginTop: 4 }}>Deploy and Launch put it here first. If a file Mothball doesn't know is already there, it's kept so you can put it back.</div>
       </div>
       <div className="field"><label>Note</label><textarea className="input" rows={2} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Old IW4X build; the newer one breaks the bot menu" /></div>

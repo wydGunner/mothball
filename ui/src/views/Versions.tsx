@@ -48,7 +48,7 @@ export function VersionsPanel({ fileId, fileName, absPath, present, refreshKey, 
   return (
     <div>
       <div className="row" style={{ marginBottom: 8 }}>
-        <div className="searchinput grow" style={{ width: 'auto' }}><LuSearch /><input className="input" placeholder="Search backups — name, description, tags…" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+        <div className="searchinput grow" style={{ width: 'auto' }}><LuSearch /><input className="input" placeholder="Search backups: name, description, tags…" value={q} onChange={(e) => setQ(e.target.value)} /></div>
         <label className="row small" style={{ whiteSpace: 'nowrap' }}><input type="checkbox" checked={namedOnly} onChange={(e) => setNamedOnly(e.target.checked)} /> Backups only</label>
         {present && <button className="btn sm" onClick={() => setBackupNow(true)}><LuShieldCheck /> Back up now…</button>}
       </div>
@@ -197,7 +197,7 @@ export function CompareDialog({ fileId, title, old, new: nw, onClose, why }: { f
 }
 
 function BinaryCompare({ r }: { r: any }) {
-  const dims = (d: any) => (d ? `${d[0]} × ${d[1]} × ${d[2]} mm` : '—');
+  const dims = (d: any) => (d ? `${d[0]} × ${d[1]} × ${d[2]} mm` : '-');
   return (
     <div>
       <p className="muted small" style={{ marginTop: 0 }}>{r.identical ? 'The two versions have identical content.' : 'This is a binary file, so it can’t be compared line by line. Here is what differs:'}</p>
@@ -310,7 +310,7 @@ export function FileTimeline({ fileId, fileName, absPath, path, projectId, prese
               <div className="grow" style={{ minWidth: 0 }}>
                 {(() => {
                   const head = (add: ReactNode) => <>
-                    <div className="row" style={{ gap: 6, alignItems: 'baseline' }}><div className="grow" style={{ minWidth: 0 }}><b className={cx(e.source === 'backup' && 'mono')}>{title}</b>{(e.source === 'filesystem' || e.source === 'project-vault') && e.title && <span className="small dim"> — {e.title}</span>}</div>{add}</div>
+                    <div className="row" style={{ gap: 6, alignItems: 'baseline' }}><div className="grow" style={{ minWidth: 0 }}><b className={cx(e.source === 'backup' && 'mono')}>{title}</b>{(e.source === 'filesystem' || e.source === 'project-vault') && e.title && <span className="small dim">: {e.title}</span>}</div>{add}</div>
                     {e.description && <div className="small" style={{ whiteSpace: 'pre-wrap' }}>{e.description}</div>}
                     <div className="small dim" title={dateTime(e.at)}>{dateTime(e.at)} · {ago(e.at)}{e.restorable ? ' · contents stored' : ''}</div>
                   </>;

@@ -81,7 +81,7 @@ export function SmartSaveDialog({ fileId, fileName, projectName, projectId, relD
       <div className="field">
         <label>What changed in this version?</label>
         <textarea ref={descRef} className="input" rows={4} value={description} onChange={(e) => setDescription(e.target.value)}
-          placeholder={'What you changed and why — e.g. “Instashoot fix: moved timing check before animation”.\nDid it work? Anything to watch out for? What should be tested next?'} />
+          placeholder={'What you changed and why, e.g. “Instashoot fix: moved timing check before animation”.\nDid it work? Anything to watch out for? What should be tested next?'} />
       </div>
       <div className="grid2">
         <div className="field"><label>Backup name</label>
@@ -99,7 +99,7 @@ export function SmartSaveDialog({ fileId, fileName, projectName, projectId, relD
 
       <div className="ss-options">
         <label className="row"><input type="checkbox" checked={before} onChange={(e) => setBefore(e.target.checked)} />
-          <div><b>Back up the file as it is on disk now, before saving</b><div className="small dim">Keeps the version from before your edits — named “{name ? name.replace(/(\.[^.]+)?$/, '_before$1') : '…_before'}”.</div></div></label>
+          <div><b>Back up the file as it is on disk now, before saving</b><div className="small dim">Keeps the version from before your edits, named “{name ? name.replace(/(\.[^.]+)?$/, '_before$1') : '…_before'}”.</div></div></label>
         <label className="row"><input type="checkbox" checked={after} onChange={(e) => setAfter(e.target.checked)} />
           <div><b>Also keep a named copy of what you're saving now</b><div className="small dim">Keeps the new version as “{name || '…'}”, so you can always get back to exactly this.</div></div></label>
       </div>

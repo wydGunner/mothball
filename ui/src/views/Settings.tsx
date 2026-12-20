@@ -138,7 +138,7 @@ function ProjectStorage() {
           {d.projects > 0 && <>
             <label className="row" style={{ alignItems: 'flex-start' }}><input type="checkbox" checked={moveExisting} onChange={(e) => setMoveExisting(e.target.checked)} style={{ marginTop: 3 }} />
               <span>Also move the {d.projects} existing project{d.projects === 1 ? '' : 's'} there ({bytes(d.bytes)})</span></label>
-            {moveExisting && <p className="small muted" style={{ marginBottom: 0 }}>Each project is copied, every file is checked against the original, and only then is the old folder deleted — so the space is freed on the old drive. If anything goes wrong with a project, it stays where it is. Close programs that have project files open first.</p>}
+            {moveExisting && <p className="small muted" style={{ marginBottom: 0 }}>Each project is copied, every file is checked against the original, and only then is the old folder deleted, so the space is freed on the old drive. If anything goes wrong with a project, it stays where it is. Close programs that have project files open first.</p>}
           </>}
         </Modal>
       )}
@@ -155,7 +155,7 @@ function BackupStorage() {
   const change = async () => {
     const dir = await pickFolder('Choose where Mothball keeps file backups and snapshots');
     if (!dir) return;
-    if (!(await confirm({ title: 'Move backup storage?', confirm: 'Copy and switch', body: <>All stored backups and snapshots are <b>copied</b> to <span className="mono">{dir}</span> and verified. Mothball then uses the new location. The old folder is left as it is — delete it yourself once you’re happy.</> }))) return;
+    if (!(await confirm({ title: 'Move backup storage?', confirm: 'Copy and switch', body: <>All stored backups and snapshots are <b>copied</b> to <span className="mono">{dir}</span> and verified. Mothball then uses the new location. The old folder is left as it is. Delete it yourself once you’re happy.</> }))) return;
     setBusy(true);
     const r: any = await act(() => call('storage.set', { path: dir }));
     setBusy(false);
@@ -172,7 +172,7 @@ function BackupStorage() {
           {isTauri && st.data.available && <button className="btn sm icon" title="Show in Explorer" onClick={() => act(() => revealPath(st.data.root))}><LuFolderOpen /></button>}
           <button className="btn sm" disabled={busy} onClick={change}>{busy ? 'Copying…' : 'Change…'}</button>
         </div>
-        {!st.data.available && <div className="alert bad small" style={{ marginTop: 8 }}>The folder can’t be reached (unplugged drive?). Backups can’t be saved or restored until it’s available again — nothing is written anywhere else.</div>}
+        {!st.data.available && <div className="alert bad small" style={{ marginTop: 8 }}>The folder can’t be reached (unplugged drive?). Backups can’t be saved or restored until it’s available again. Nothing is written anywhere else.</div>}
         <p className="small" style={{ marginBottom: 0 }}>{st.data.stats.versions} stored versions of {st.data.stats.files} files · {bytes(st.data.stats.bytes)}</p>
       </>}
     </div>
@@ -216,7 +216,7 @@ function BackupCard({ nav, dataDir }: { nav: Nav; dataDir?: string }) {
         <span><b>Include the project files themselves</b><div className="small dim">Copies every tracked file (your scripts, models, prints…) so the backup alone can bring a project back. Skip files larger than <input className="input" type="number" min={1} style={{ width: 80, padding: '1px 6px' }} value={maxMb} onChange={(e) => setMaxMb(Math.max(1, Number(e.target.value) || 1))} /> MB.</div></span></label>
       {!files && <div className="alert warn small" style={{ marginBottom: 10 }}><LuTriangleAlert /><div>Without this, project files aren't copied: linked projects are saved as references to their folders. Managed project files live in <span className="mono">{dataDir}{dataDir?.includes('\\') ? '\\' : '/'}managed</span>.</div></div>}
       <button className="btn primary" disabled={!dest || busy} onClick={run}>{busy ? 'Backing up…' : 'Create backup now'}</button>
-      {result && <div className="alert info" style={{ marginTop: 12 }}><LuShieldCheck /><div className="grow">Backup written to <span className="mono" style={{ wordBreak: 'break-all' }}>{result.path}</span> — {result.verification.checkedFiles} files verified{result.projectFiles ? `, including ${result.projectFiles} project files (${bytes(result.projectBytes)})` : ''}.{result.skipped?.length > 0 && <> {result.skipped.length} project file(s) skipped: {result.skipped.slice(0, 3).map((x: any) => `${x.path || x.project} (${x.reason})`).join(', ')}{result.skipped.length > 3 ? '…' : ''}</>}</div>
+      {result && <div className="alert info" style={{ marginTop: 12 }}><LuShieldCheck /><div className="grow">Backup written to <span className="mono" style={{ wordBreak: 'break-all' }}>{result.path}</span>: {result.verification.checkedFiles} files verified{result.projectFiles ? `, including ${result.projectFiles} project files (${bytes(result.projectBytes)})` : ''}.{result.skipped?.length > 0 && <> {result.skipped.length} project file(s) skipped: {result.skipped.slice(0, 3).map((x: any) => `${x.path || x.project} (${x.reason})`).join(', ')}{result.skipped.length > 3 ? '…' : ''}</>}</div>
         {isTauri && <button className="btn sm" onClick={() => act(() => revealPath(result.path))}>Show</button>}</div>}
     </div>
   );
@@ -266,7 +266,7 @@ function ScheduleCard() {
       <div className="row">
         <button className="btn primary" onClick={() => save({ dest: s.dest, everyDays: s.everyDays, keep: s.keep, includeFiles: s.includeFiles, zip: s.zip })}>Save schedule</button>
         <button className="btn" disabled={!s.dest} onClick={runNow} title="Make a scheduled backup right away (counts toward Keep)">Run now</button>
-        <span className="small dim right">{s.lastRun ? <>Last run {dateTime(s.lastRun)} — {s.lastResult?.ok ? 'OK' : <span style={{ color: 'var(--bad)' }}>failed: {s.lastResult?.error}</span>}</> : 'Never run'}{s.enabled && s.nextRun ? ` · next ${dateTime(s.nextRun)}` : ''}</span>
+        <span className="small dim right">{s.lastRun ? <>Last run {dateTime(s.lastRun)}: {s.lastResult?.ok ? 'OK' : <span style={{ color: 'var(--bad)' }}>failed: {s.lastResult?.error}</span>}</> : 'Never run'}{s.enabled && s.nextRun ? ` · next ${dateTime(s.nextRun)}` : ''}</span>
       </div>
     </div>
   );
@@ -312,11 +312,11 @@ function RestoreCard({ nav }: { nav: Nav }) {
         <button className="btn primary" title="Verify every checksum and the database before showing what can be restored" disabled={!path || loading} onClick={() => open(path)}>{loading ? 'Checking…' : 'Check'}</button></div>
       {info && <div style={{ marginTop: 12 }}>
         {info.verification.ok
-          ? <div className="alert info"><LuShieldCheck /><div>Verified — {info.verification.checkedFiles} files match their checksums; database integrity check passed.</div></div>
+          ? <div className="alert info"><LuShieldCheck /><div>Verified: {info.verification.checkedFiles} files match their checksums; database integrity check passed.</div></div>
           : <div className="alert bad"><LuTriangleAlert /><div>Problems found, so restoring is disabled:<ul>{info.verification.problems.map((p: string, i: number) => <li key={i}>{p}</li>)}</ul></div></div>}
         <div className="kv" style={{ margin: '10px 0' }}>
           <span>Made</span><span>{dateTime(info.createdAt)}{info.automatic ? ' (scheduled)' : ''} · app {info.appVersion}</span>
-          <span>Contains</span><span>{info.projects.length} project(s){info.includesProjectFiles ? ' with copies of their files' : ' — metadata only, no project files'}</span>
+          <span>Contains</span><span>{info.projects.length} project(s){info.includesProjectFiles ? ' with copies of their files' : ' (metadata only, no project files)'}</span>
         </div>
         <table className="list"><tbody>{info.projects.map((p: any) => (
           <tr key={p.id}>
@@ -354,7 +354,7 @@ function RestoreFilesDialog({ path, p, onClose, onDone }: { path: string; p: any
         <p style={{ marginTop: 0 }}>Into <span className="mono" style={{ wordBreak: 'break-all' }}>{pv.data.root}</span>{!pv.data.rootExists && ' (this folder will be created)'}:</p>
         <ul className="small">
           <li><b>{pv.data.recreate}</b> missing file(s) will be recreated</li>
-          <li><b>{pv.data.differs}</b> file(s) differ from the backup — {overwrite ? <b>they'll be replaced</b> : 'left as they are'}</li>
+          <li><b>{pv.data.differs}</b> file(s) differ from the backup: {overwrite ? <b>they'll be replaced</b> : 'left as they are'}</li>
           <li><b>{pv.data.unchanged}</b> already match</li>
           <li>Files that aren't in the backup are never touched or deleted</li>
         </ul>
@@ -371,7 +371,7 @@ function UpdateCheck() {
     <>
       <button className="btn sm" onClick={async () => {
         setState('Checking…');
-        try { const u = await (window as any).__pvCheckUpdate?.(); setState(u ? `Version ${u.version} is available — use the Update button at the top.` : 'You have the latest version.'); }
+        try { const u = await (window as any).__pvCheckUpdate?.(); setState(u ? `Version ${u.version} is available. Use the Update button at the top.` : 'You have the latest version.'); }
         catch (e: any) { setState('Could not check: ' + (e?.message || e)); }
       }}>Check for updates</button>
       <span className="small muted">{state}</span>
@@ -439,7 +439,7 @@ function CustomTypes({ nav }: { nav: Nav }) {
   return (
     <div className="card pad" style={{ marginTop: 16 }}>
       <h2>Your own types</h2>
-      <p className="muted small" style={{ marginTop: 0 }}>Make a type for anything the built-in ones don’t fit — a Plutonium mod, a Minecraft datapack, a cosplay build — with the detail fields you want filled in. It appears in the project type list under “Your types”.</p>
+      <p className="muted small" style={{ marginTop: 0 }}>Make a type for anything the built-in ones don’t fit (a Plutonium mod, a Minecraft datapack, a cosplay build) with the detail fields you want filled in. It appears in the project type list under “Your types”.</p>
       {types.map((t) => (
         <div key={t.id} className="printer-set-row">
           <ProjectIcon category={t.base} size={20} />
@@ -492,7 +492,7 @@ function TimeSettings() {
   return (
     <div className="card pad">
       <h2>Time tracking</h2>
-      <p className="muted small" style={{ marginTop: 0 }}>Each project’s Overview shows time spent on it: time you log or run the timer for, plus — if this is on — work sessions estimated from when the project’s files were saved, so time in Blender, Vegas, your slicer or an IDE counts too. Saves within 30 minutes of each other count as one session (plus 10 minutes before the first save). Overlapping time is only counted once.</p>
+      <p className="muted small" style={{ marginTop: 0 }}>Each project’s Overview shows time spent on it: time you log or run the timer for, plus, if this is on, work sessions estimated from when the project’s files were saved, so time in Blender, Vegas, your slicer or an IDE counts too. Saves within 30 minutes of each other count as one session (plus 10 minutes before the first save). Overlapping time is only counted once.</p>
       <label className="row"><input type="checkbox" checked={on} onChange={async (e) => { const v = e.target.checked; setOn(v); await act(() => call('time.setEstimate', { on: v })); }} /> Estimate time from file activity</label>
     </div>
   );

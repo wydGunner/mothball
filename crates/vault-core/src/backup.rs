@@ -35,7 +35,7 @@ fn export_project(v: &Vault, pid: &str, dir: &Path) -> DbResult<()> {
         w(dir.join("notes").join(fname), format!("# {}\n\n_Category: {}_\n\n{}\n", md_escape_title(&n.s("title")), n.s("category"), n.s("body_md")))?;
     }
 
-    let mut files_md = format!("# Documented files — {}\n\nRoot: `{}` ({})\n\n", pj.str_of("name").unwrap_or_default(), pj.str_of("rootPath").unwrap_or_default(), pj.str_of("mode").unwrap_or_default());
+    let mut files_md = format!("# Documented files: {}\n\nRoot: `{}` ({})\n\n", pj.str_of("name").unwrap_or_default(), pj.str_of("rootPath").unwrap_or_default(), pj.str_of("mode").unwrap_or_default());
     for f in v.db.query(
         "SELECT f.rel_path, f.state, f.sha256, d.purpose, d.notes_md, d.warnings FROM files f JOIN file_docs d ON d.file_id=f.id
          WHERE f.project_id=? AND (d.purpose!='' OR d.notes_md!='' OR d.warnings!='') ORDER BY f.rel_path",
@@ -68,7 +68,7 @@ fn export_project(v: &Vault, pid: &str, dir: &Path) -> DbResult<()> {
 
     let mut tl = String::from("# Timeline\n\n");
     for e in v.db.query("SELECT * FROM timeline WHERE project_id=? ORDER BY at", p![pid])? {
-        tl.push_str(&format!("- {} — {}{}\n", crate::util::iso_utc(e.i("at")), e.s("summary"), if e.s("detail").is_empty() { String::new() } else { format!(" ({})", e.s("detail")) }));
+        tl.push_str(&format!("- {}: {}{}\n", crate::util::iso_utc(e.i("at")), e.s("summary"), if e.s("detail").is_empty() { String::new() } else { format!(" ({})", e.s("detail")) }));
     }
     w(dir.join("timeline.md"), tl)?;
     Ok(())

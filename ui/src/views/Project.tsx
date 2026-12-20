@@ -180,7 +180,7 @@ export function ProjectView({ nav, id, tab: initialTab, focus: initialFocus, act
       </div>
       {!project.rootAvailable && (
         <div className="alert bad" style={{ margin: '0 16px 8px' }}><LuTriangleAlert />
-          <div className="grow">The project folder <span className="mono">{project.rootPath}</span> is not reachable — the drive may be disconnected, or the folder was moved or renamed. Your notes and history are safe; nothing has been marked as deleted.</div>
+          <div className="grow">The project folder <span className="mono">{project.rootPath}</span> is not reachable. The drive may be disconnected, or the folder was moved or renamed. Your notes and history are safe; nothing has been marked as deleted.</div>
           {project.mode === 'linked' && <button className="btn sm" onClick={async () => { const p = await pickFolder('Select the new location of this project'); if (p) { await act(() => call('projects.relink', { id, path: p }), 'Folder re-linked'); await scan(false); } }}>Re-link folder…</button>}
           <button className="btn sm" onClick={() => scan(false)}>Retry</button>
         </div>
@@ -207,7 +207,7 @@ export function ProjectView({ nav, id, tab: initialTab, focus: initialFocus, act
         {tab === 'git' && <GitTab ctx={ctx} />}
       </div>
       {dropImport && <ImportDialog projectId={id} paths={dropImport} initialDir="" onClose={() => setDropImport(null)} onDone={() => { setScanTick((t) => t + 1); reload(); nav.refreshProjects(); }} />}
-      {dropping && <div className="dropzone"><div className="card pad"><LuCircleCheck /> Drop to import into “{project.name}” — you'll confirm the folder next</div></div>}
+      {dropping && <div className="dropzone"><div className="card pad"><LuCircleCheck /> Drop to import into “{project.name}”. You'll confirm the folder next</div></div>}
     </div>
   );
 }

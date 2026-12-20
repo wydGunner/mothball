@@ -36,7 +36,7 @@ export function HistoryTab({ ctx }: { ctx: ProjectCtx }) {
     <div className="page">
       <p className="small muted" style={{ marginTop: 0 }}>
         <b>File backups</b> are stored copies of single files. <b>Snapshots</b> capture the whole project at a moment.
-        Both live in Mothball’s backup storage, separate from your project folder and from Git commits. The <b>Timeline</b> tab is only an activity log — it records what happened but holds no file contents.
+        Both live in Mothball’s backup storage, separate from your project folder and from Git commits. The <b>Timeline</b> tab is only an activity log: it records what happened but holds no file contents.
       </p>
       <div className="histsplit">
         <BackupBrowser ctx={ctx} />
@@ -71,7 +71,7 @@ function BackupBrowser({ ctx }: { ctx: ProjectCtx }) {
     <section className="card pad">
       <h3 style={{ marginTop: 0 }}><LuShieldCheck /> File backups</h3>
       <div className="row" style={{ flexWrap: 'wrap', marginBottom: 8 }}>
-        <div className="searchinput grow" style={{ width: 'auto', minWidth: 220 }}><LuSearch /><input className="input" placeholder="Search — file name, backup name, description, tags…" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+        <div className="searchinput grow" style={{ width: 'auto', minWidth: 220 }}><LuSearch /><input className="input" placeholder="Search: file name, backup name, description, tags…" value={q} onChange={(e) => setQ(e.target.value)} /></div>
         <label className="row small" style={{ whiteSpace: 'nowrap' }}><input type="checkbox" checked={namedOnly} onChange={(e) => setNamedOnly(e.target.checked)} /> Backups only (hide automatic versions)</label>
       </div>
       <div className="row small" style={{ flexWrap: 'wrap', marginBottom: 8 }}>
@@ -127,14 +127,14 @@ function Snapshots({ ctx }: { ctx: ProjectCtx }) {
     return () => clearInterval(t);
   }, [list.data]);
   const checkpoint = async () => {
-    const r = await act(() => call('snapshots.create', { projectId: pid, name: `Checkpoint ${new Date().toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`, description: 'Temporary: before edits I was unsure of', maxFileMb: 200, expiresAt: Date.now() + 24 * HOUR }), 'Checkpoint saved — it deletes itself in a day unless you keep it');
+    const r = await act(() => call('snapshots.create', { projectId: pid, name: `Checkpoint ${new Date().toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`, description: 'Temporary: before edits I was unsure of', maxFileMb: 200, expiresAt: Date.now() + 24 * HOUR }), 'Checkpoint saved. It deletes itself in a day unless you keep it');
     if (r) { snapsChanged(); ctx.reload(); }
   };
   const confirm = useConfirm();
   const act = useAction();
   return (
     <section className="card pad" style={{ marginBottom: 16 }}>
-      <div className="row"><h3 className="grow" style={{ margin: 0 }}><LuCamera /> Project snapshots</h3><button className="btn sm" title="A snapshot that deletes itself in a day unless you keep it — for edits you're unsure of" onClick={checkpoint}><LuTimer /> Quick checkpoint</button><button className="btn sm primary" onClick={() => setCreating(true)}><LuCamera /> Create snapshot…</button></div>
+      <div className="row"><h3 className="grow" style={{ margin: 0 }}><LuCamera /> Project snapshots</h3><button className="btn sm" title="A snapshot that deletes itself in a day unless you keep it, for edits you're unsure of" onClick={checkpoint}><LuTimer /> Quick checkpoint</button><button className="btn sm primary" onClick={() => setCreating(true)}><LuCamera /> Create snapshot…</button></div>
       <p className="small dim">A restore point for every file in the project. Unchanged contents are shared with file backups, so snapshots are cheap. Trying something risky? A <b>quick checkpoint</b> lets you go back, and deletes itself after a day if you don't need it.</p>
       {list.error ? <div className="alert bad">{list.error}</div> : !list.data ? <div className="small muted">Loading…</div> : !list.data.length ? <div className="small muted">No snapshots yet.</div> :
         list.data.map((s) => (
@@ -149,7 +149,7 @@ function Snapshots({ ctx }: { ctx: ProjectCtx }) {
             <button className="btn ghost sm icon" title="Details" onClick={() => setViewing(s)}><LuEye /></button>
             {s.expiresAt && <>
               <button className="btn sm" title="Give it another day" onClick={async () => { await act(() => call('snapshots.setExpiry', { id: s.id, expiresAt: Math.max(s.expiresAt!, Date.now()) + 24 * HOUR })); snapsChanged(); }}>+1 day</button>
-              <button className="btn sm" title="Keep this snapshot until you delete it" onClick={async () => { await act(() => call('snapshots.setExpiry', { id: s.id, expiresAt: null }), 'Kept — it stays until you delete it'); snapsChanged(); }}><LuPin /> Keep</button>
+              <button className="btn sm" title="Keep this snapshot until you delete it" onClick={async () => { await act(() => call('snapshots.setExpiry', { id: s.id, expiresAt: null }), 'Kept. It stays until you delete it'); snapsChanged(); }}><LuPin /> Keep</button>
             </>}
             <button className="btn ghost sm" onClick={() => setRestoring(s)}><LuUndo2 /> Restore…</button>
             <button className="btn ghost sm icon" title="Delete snapshot" onClick={async () => { if (await confirm({ title: 'Delete this snapshot?', danger: true, confirm: 'Delete snapshot', body: <>The restore point “<b>{s.name}</b>” is removed from backup storage. Your project files are not touched, and file backups are kept.</> })) { await act(() => call('snapshots.delete', { id: s.id }), 'Snapshot deleted'); snapsChanged(); } }}><LuTrash2 /></button>
@@ -161,7 +161,7 @@ function Snapshots({ ctx }: { ctx: ProjectCtx }) {
       {viewing && <Modal title={`Snapshot · ${viewing.name}`} onClose={() => setViewing(null)}>
         <p className="small">{dateTime(viewing.at)} · {viewing.fileCount} {viewing.fileCount === 1 ? 'file' : 'files'} · {bytes(viewing.bytes)}</p>
         {viewing.description && <p>{viewing.description}</p>}
-        {viewing.skipped.length ? <><b className="small">Not included</b><ul className="small">{viewing.skipped.slice(0, 200).map((x) => <li key={x.path}><span className="mono">{x.path}</span> — {x.reason}</li>)}</ul></> : <p className="small dim">Every tracked file was included.</p>}
+        {viewing.skipped.length ? <><b className="small">Not included</b><ul className="small">{viewing.skipped.slice(0, 200).map((x) => <li key={x.path}><span className="mono">{x.path}</span>: {x.reason}</li>)}</ul></> : <p className="small dim">Every tracked file was included.</p>}
       </Modal>}
     </section>
   );
@@ -191,7 +191,7 @@ export function CheckpointButton({ projectId, rootPath, scanTick, onRestored }: 
   const active = (list.data || []).filter((s) => s.expiresAt && s.expiresAt > Date.now()).sort((a, b) => b.at - a.at)[0];
   const make = async () => {
     setBusy(true);
-    const r = await act(() => call('snapshots.create', { projectId, name: `Checkpoint ${new Date().toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`, description: 'Temporary: before edits I was unsure of', maxFileMb: 200, expiresAt: Date.now() + 24 * HOUR }), 'Checkpoint saved — the whole project. It deletes itself in a day unless you keep it.');
+    const r = await act(() => call('snapshots.create', { projectId, name: `Checkpoint ${new Date().toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`, description: 'Temporary: before edits I was unsure of', maxFileMb: 200, expiresAt: Date.now() + 24 * HOUR }), 'Checkpoint saved: the whole project. It deletes itself in a day unless you keep it.');
     setBusy(false);
     if (r) { snapsChanged(); setOpen(false); }
   };
@@ -206,8 +206,8 @@ export function CheckpointButton({ projectId, rootPath, scanTick, onRestored }: 
         <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
           <button className="btn sm primary" onClick={() => { setOpen(false); setRestoring(active); }}><LuUndo2 /> Go back to it…</button>
           <button className="btn sm" onClick={async () => { await act(() => call('snapshots.setExpiry', { id: active.id, expiresAt: active.expiresAt! + 24 * HOUR })); snapsChanged(); }}>+1 day</button>
-          <button className="btn sm" onClick={async () => { await act(() => call('snapshots.setExpiry', { id: active.id, expiresAt: null }), 'Kept — find it under Backups → Project snapshots'); snapsChanged(); setOpen(false); }}><LuPin /> Keep</button>
-          <button className="btn sm" title="Delete it now — the edits worked out" onClick={async () => { if (await confirm({ title: 'Delete this checkpoint?', danger: true, confirm: 'Delete', body: <>“<b>{active.name}</b>” is removed. Your project files are not touched.</> })) { await act(() => call('snapshots.delete', { id: active.id }), 'Checkpoint deleted'); snapsChanged(); setOpen(false); } }}><LuTrash2 /> Delete</button>
+          <button className="btn sm" onClick={async () => { await act(() => call('snapshots.setExpiry', { id: active.id, expiresAt: null }), 'Kept. Find it under Backups → Project snapshots'); snapsChanged(); setOpen(false); }}><LuPin /> Keep</button>
+          <button className="btn sm" title="Delete it now, the edits worked out" onClick={async () => { if (await confirm({ title: 'Delete this checkpoint?', danger: true, confirm: 'Delete', body: <>“<b>{active.name}</b>” is removed. Your project files are not touched.</> })) { await act(() => call('snapshots.delete', { id: active.id }), 'Checkpoint deleted'); snapsChanged(); setOpen(false); } }}><LuTrash2 /> Delete</button>
         </div>
         <div className="row" style={{ marginTop: 10 }}><button className="btn sm ghost" disabled={busy} onClick={make}><LuTimer /> New checkpoint</button></div>
       </div>}

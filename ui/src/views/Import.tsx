@@ -85,7 +85,7 @@ export function ImportDialog({ projectId, paths, initialDir, onClose, onDone }: 
     if (!r) return;
     onDone();
     onClose();
-    toast(`${r.name} now works on ${r.rootPath} directly${r.copied ? ` — ${r.copied} file(s) from app storage were copied there` : ''}${r.renamed?.length ? ` (${r.renamed.length} renamed to avoid overwriting)` : ''}. The old copy in app storage was left as it was.`, 'success');
+    toast(`${r.name} now works on ${r.rootPath} directly${r.copied ? `, and ${r.copied} file(s) from app storage were copied there` : ''}${r.renamed?.length ? ` (${r.renamed.length} renamed to avoid overwriting)` : ''}. The old copy in app storage was left as it was.`, 'success');
   };
   const run = async () => {
     if (op === 'update') return runUpdate();
@@ -138,7 +138,7 @@ export function ImportDialog({ projectId, paths, initialDir, onClose, onDone }: 
             <div><b><LuMoveRight /> Move into the project</b><div className="small dim">The files leave their current folder, so there's only one copy. Undo moves them back.</div></div></label>
           <label className={cx('opcard', op === 'inplace' && 'on', pv.mode !== 'managed' && 'disabled')}><input type="radio" name="importop" checked={op === 'inplace'} disabled={pv.mode !== 'managed'} onChange={() => setOp('inplace')} />
             <div><b><LuFolderOpen /> Edit them where they are</b><div className="small dim">{pv.mode === 'managed'
-              ? 'The project starts working on that folder directly — nothing is copied, and you edit the real files.'
+              ? 'The project starts working on that folder directly. Nothing is copied, and you edit the real files.'
               : <>This project already works directly on <span className="mono">{pv.root}</span>. Files outside it need to be copied or moved in.</>}</div></div></label>
         </div>
         {hasZip && op !== 'inplace' && op !== 'update' && <label className="row small" style={{ gap: 6, marginTop: 10 }}>
@@ -154,12 +154,12 @@ export function ImportDialog({ projectId, paths, initialDir, onClose, onDone }: 
         {op === 'inplace' && <div className="import-dest">
           <div><span className="dim small">Project folder</span>
             <div className="row" style={{ gap: 6, minWidth: 0 }}>
-              <span className="mono small grow" style={{ wordBreak: 'break-all' }}>{inplaceDir || '—'}</span>
+              <span className="mono small grow" style={{ wordBreak: 'break-all' }}>{inplaceDir || '-'}</span>
               <button className="btn sm" onClick={async () => { const f = await pickFolder('Folder this project should work on'); if (f) setInplaceDir(f); }}>Choose…</button>
             </div></div>
           <div><span className="dim small">What happens</span><span className="small">
             {pv.projectName} becomes a <b>linked</b> project on this folder: every file in it shows up in Mothball and is edited in place.
-            {pv.fileCount > 0 && <> The {pv.fileCount} file(s) already in the project are copied there first (never overwriting — a different file with the same name gets a new name). The old copy in app storage is left alone.</>}
+            {pv.fileCount > 0 && <> The {pv.fileCount} file(s) already in the project are copied there first (never overwriting: a different file with the same name gets a new name). The old copy in app storage is left alone.</>}
             {' '}Make sure the folder contains only this project.
           </span></div>
         </div>}

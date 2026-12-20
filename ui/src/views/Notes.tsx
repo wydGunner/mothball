@@ -110,7 +110,7 @@ export function NotesTab({ ctx }: { ctx: ProjectCtx }) {
       {side.handle}
       <div className="pane grow">
         {selected ? <NoteEditor key={selected} id={selected} ctx={ctx} categories={info.data?.noteCategories || []} onChanged={tree.reload} />
-          : <Empty icon={<LuNotebookPen />} title="Project knowledge base">Architecture, setup guides, troubleshooting, ideas, journals — organized as a tree. Drag notes onto each other to nest them.</Empty>}
+          : <Empty icon={<LuNotebookPen />} title="Project knowledge base">Architecture, setup guides, troubleshooting, ideas, journals, organized as a tree. Drag notes onto each other to nest them.</Empty>}
       </div>
       {trash && <Trash pid={pid} onClose={() => setTrash(false)} onRestored={(id) => { tree.reload(); setSelected(id); }} />}
     </div>

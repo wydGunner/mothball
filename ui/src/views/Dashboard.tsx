@@ -251,7 +251,7 @@ export function Dashboard({ nav, onNew }: { nav: Nav; onNew: () => void }) {
                 <td><StatusPill status={p.status} colors={colors} /></td><td className="muted">{typeLabel(typeKeyOf(p.category, p.module))}</td>
                 <td style={{ width: 110 }}><div className="progress"><div style={{ width: `${p.progress}%` }} /></div></td>
                 <td>{p.fileCount}{!p.rootAvailable && <LuTriangleAlert color="var(--bad)" title="Folder not reachable" />}</td><td>{bytes(p.bytes)}</td>
-                <td className="muted">{p.latestActivity ? `${p.latestActivity} · ${ago(p.latestActivityAt)}` : '—'}</td><td className="muted">{ago(p.createdAt)}</td>
+                <td className="muted">{p.latestActivity ? `${p.latestActivity} · ${ago(p.latestActivityAt)}` : '-'}</td><td className="muted">{ago(p.createdAt)}</td>
               </tr>
             ))}
           </tbody>
@@ -459,7 +459,7 @@ function AttentionList({ data, nav }: { data?: DashData; nav: Nav }) {
       <span className="ds-name">{a.name}</span>
       <span className="ds-why">{a.reasons.map((r) => r.text).join(' · ')}</span>
     </button>
-  ))}</> : <div className="ds-empty"><LuCircleCheck /> All clear — no missing files, offline folders or out-of-date notes.</div>;
+  ))}</> : <div className="ds-empty"><LuCircleCheck /> All clear: no missing files, offline folders or out-of-date notes.</div>;
 }
 
 /** Latest file changes across all projects. */
@@ -473,7 +473,7 @@ function RecentList({ data, nav }: { data?: DashData; nav: Nav }) {
       <span className="ds-why">{r.projectName} · {CHANGE_WORD[r.change] || r.change}</span>
       <span className="ds-when">{ago(r.at)}</span>
     </button>
-  ))}</> : <div className="ds-empty">Edits you make to project files — here or in other programs — show up here.</div>;
+  ))}</> : <div className="ds-empty">Edits you make to project files, here or in other programs, show up here.</div>;
 }
 
 /** A project card: its picture (print plate, cover image) or, for code, the file you touched last. */

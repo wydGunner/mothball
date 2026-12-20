@@ -1306,7 +1306,7 @@ pub fn main_with_args() -> i32 {
             res = crash(&Opts { rounds: 2000, crash: 15, ..o.clone() }, &std::env::current_exe().unwrap_or_default());
         }
         match &res {
-            Ok(()) => println!("\nPASSED — every check held (seed {}).", o.seed),
+            Ok(()) => println!("\nPASSED: every check held (seed {}).", o.seed),
             Err(e) => println!("\n{e}\n\nFAILED (seed {}). Copy everything in this window and send it over.", o.seed),
         }
         println!("\nPress Enter to close.");

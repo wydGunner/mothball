@@ -119,7 +119,7 @@ export function ModelViewer({ fileId, size, auto }: { fileId: string; size: numb
   const reset = () => { view.current = { yaw: -0.6, pitch: 0.45, zoom: 1 }; redraw.current(); };
 
   if (!want) return (
-    <div className="modelview empty"><button className="btn" onClick={() => setWant(true)}><LuBox /> Show 3D preview</button><span className="small dim">{(size / 1048576).toFixed(0)} MB model — loading may take a few seconds</span></div>
+    <div className="modelview empty"><button className="btn" onClick={() => setWant(true)}><LuBox /> Show 3D preview</button><span className="small dim">{(size / 1048576).toFixed(0)} MB model, loading may take a few seconds</span></div>
   );
   if (err) return <div className="small muted">{err}</div>;
   const dims = mesh ? [mesh.max[0] - mesh.min[0], mesh.max[1] - mesh.min[1], mesh.max[2] - mesh.min[2]].map((x) => x.toFixed(1)).join(' × ') : '';

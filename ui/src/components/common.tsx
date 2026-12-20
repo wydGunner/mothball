@@ -247,7 +247,7 @@ export function ContextMenuProvider({ children }: { children: ReactNode }) {
           { label: 'Paste', icon: <LuClipboardPaste />, hint: 'Ctrl+V', disabled: !editable, onClick: () => {
             navigator.clipboard.readText().then(
               (text) => { field.focus(); document.execCommand('insertText', false, text); },
-              () => { field.focus(); if (!document.execCommand('paste')) toast('Press Ctrl+V to paste here — the clipboard could not be read.'); },
+              () => { field.focus(); if (!document.execCommand('paste')) toast('Press Ctrl+V to paste here. The clipboard could not be read.'); },
             );
           } },
           { sep: true, label: '' },
@@ -406,7 +406,7 @@ export function useAutosave(save: () => Promise<void>, delay = 800) {
 }
 
 export function SaveState({ state }: { state: string }) {
-  if (state === 'error') return <span className="savestate" style={{ color: 'var(--bad)' }}>Save failed — retrying on next edit</span>;
+  if (state === 'error') return <span className="savestate" style={{ color: 'var(--bad)' }}>Save failed, retrying on next edit</span>;
   // Every label is laid out in the same grid cell and only the current one is visible,
   // so the slot is as wide as the longest label in whatever font is in use: the
   // changing text never reflows the row (a reflow mid-click makes clicks miss).

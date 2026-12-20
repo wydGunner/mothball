@@ -146,7 +146,7 @@ export function CommandPalette({ nav, route, onClose, onNewProject }: { nav: Nav
           icon: <LuShieldCheck />,
           label: <><span className="kindtag backup">backup copy</span><span className="fname-hl"><Highlight text={h.backupName || h.fileName || h.title} terms={terms} /></span></>,
           sub: <span className="ppath"><span className="ppath-dir">of {crumbs(h.projectId, h.projectName, dir)} / {h.fileName} · {h.at ? `${dateTime(h.at)} (${ago(h.at)})` : ''} · {REASON[h.reason || ''] || h.reason}</span></span>,
-          title: `Stored copy of ${path} — not the live file`,
+          title: `Stored copy of ${path}, not the live file`,
           snippet: h.description || undefined,
           backup: h,
           run: () => goHistory(h),
@@ -212,7 +212,7 @@ export function CommandPalette({ nav, route, onClose, onNewProject }: { nav: Nav
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="modal palette" role="dialog" aria-label="Search and commands">
-        <input ref={input} value={q} placeholder="Search files, notes, tasks, projects, functions (@name) — or type a command…" onChange={(e) => setQ(e.target.value)}
+        <input ref={input} value={q} placeholder="Search files, notes, tasks, projects, functions (@name), or type a command…" onChange={(e) => setQ(e.target.value)}
           role="combobox" aria-expanded="true" aria-controls="pv-palette-list" aria-activedescendant={items[sel] ? `pv-item-${sel}` : undefined}
           onKeyDown={(e) => {
             if (e.key === 'Escape') { if (!menuOpen()) onClose(); }

@@ -10,7 +10,7 @@ interface Preview { dest: string; source: string; copy: number; update: number; 
 const DEPLOYABLE = new Set(['game', 'addon', 'software']);
 
 const HINTS: Record<string, { dest: string; exe: string; args: string; note: string }> = {
-  addon: { dest: 'C:\\Program Files (x86)\\World of Warcraft\\_retail_\\Interface\\AddOns\\MyAddon', exe: '', args: '', note: 'For WoW, deploy to Interface\\AddOns\\<addon folder name> — the folder name must match the .toc file name. Type /reload in game to pick up changes.' },
+  addon: { dest: 'C:\\Program Files (x86)\\World of Warcraft\\_retail_\\Interface\\AddOns\\MyAddon', exe: '', args: '', note: 'For WoW, deploy to Interface\\AddOns\\<addon folder name>. The folder name must match the .toc file name. Type /reload in game to pick up changes.' },
   game: { dest: 'D:\\Games\\MW2\\mods\\omen', exe: 'D:\\Games\\MW2\\iw4x.exe', args: '+set fs_game mods/omen', note: 'For IW4X, deploy to <game folder>\\mods\\<mod name> and launch iw4x.exe with +set fs_game mods/<mod name>.' },
   software: { dest: 'D:\\Tools\\MyTool', exe: '', args: '', note: '' },
 };
@@ -43,7 +43,7 @@ export function DeployButtons({ project }: { project: Project }) {
     const depNote = depIn.length ? ` · put in place: ${depIn.join(', ')}` : '';
     if (r.errors.length) toast(`Deploy finished with ${r.errors.length} error(s):\n${r.errors.slice(0, 3).join('\n')}`, 'error');
     else if (depFail.length) toast(`Deployed, but ${depFail.map((d) => `${d.name} couldn't be put in place (${d.error})`).join('; ')}`, 'error');
-    else toast(n || depIn.length ? `Deployed: ${r.copied} copied${r.removed ? `, ${r.removed} removed` : ''}${depNote}` : 'Already up to date — nothing to copy', 'success');
+    else toast(n || depIn.length ? `Deployed: ${r.copied} copied${r.removed ? `, ${r.removed} removed` : ''}${depNote}` : 'Already up to date, nothing to copy', 'success');
     window.dispatchEvent(new CustomEvent('pv:changed'));
     load();
     if (thenLaunch && !r.errors.length) await launch();
@@ -67,7 +67,7 @@ export function DeployButtons({ project }: { project: Project }) {
           <button className="btn" onClick={() => setBlocked(null)}>Cancel</button>
           <button className="btn danger" onClick={() => deploy(true)}>Overwrite and deploy</button>
         </>}>
-          <p className="muted" style={{ marginTop: 0 }}>These files in <span className="mono">{blocked.dest}</span> are different from what was last deployed, or weren’t put there by this app. Nothing was copied yet. Overwriting replaces them with the project’s versions — copy anything you changed there back into the project first if you want to keep it.</p>
+          <p className="muted" style={{ marginTop: 0 }}>These files in <span className="mono">{blocked.dest}</span> are different from what was last deployed, or weren’t put there by this app. Nothing was copied yet. Overwriting replaces them with the project’s versions. Copy anything you changed there back into the project first if you want to keep it.</p>
           <ul className="small mono" style={{ maxHeight: 220, overflow: 'auto' }}>{blocked.changes.filter((c) => c.action === 'conflict').map((c) => <li key={c.path}>{c.path}</li>)}</ul>
         </Modal>
       )}
@@ -97,7 +97,7 @@ function DeploySetup({ project, cfg, onClose, onSaved }: { project: Project; cfg
       <button className="btn" disabled={!f.dest.trim()} onClick={preview}>Preview</button>
       <button className="btn primary" onClick={save}>Save</button>
     </>}>
-      <p className="muted small" style={{ marginTop: 0 }}>Copies the project’s files into another folder — a game’s mod or addon folder, say — whenever you press Deploy. Only changed files are copied. Files someone changed in that folder are never overwritten without asking.{hint.note && <> {hint.note}</>}</p>
+      <p className="muted small" style={{ marginTop: 0 }}>Copies the project’s files into another folder (a game’s mod or addon folder, say) whenever you press Deploy. Only changed files are copied. Files someone changed in that folder are never overwritten without asking.{hint.note && <> {hint.note}</>}</p>
       <div className="field"><label>Deploy to</label>
         <div className="row"><input className="input mono" value={f.dest} placeholder={hint.dest} onChange={(e) => setF({ ...f, dest: e.target.value })} />
           <button className="btn" onClick={async () => { const p = await pickFolder('Folder to deploy into'); if (p) setF({ ...f, dest: p }); }}><LuFolderOpen /> Browse…</button></div>

@@ -70,7 +70,7 @@ export function usePrintHistory(stamp: unknown): [PrintRecord[], () => void] {
 export function printerLine(p: PrinterStatus): string {
   if (p.state === 'error') return p.message || 'Cannot connect';
   if (p.state === 'connecting') return 'Connecting…';
-  if (p.state === 'offline') return 'Offline — reconnecting';
+  if (p.state === 'offline') return 'Offline, reconnecting';
   const stage = p.stage || '';
   if (ACTIVE.has(stage)) {
     const verb = stage === 'pause' ? 'Paused' : stage === 'prepare' ? 'Preparing' : 'Printing';
@@ -204,7 +204,7 @@ export function PrinterSettings() {
       <p className="muted small" style={{ marginTop: 0 }}>
         Mothball can watch a Bambu Lab printer on your network: what it's printing, how far along it is, and whether each print finished or failed.
         Finished and failed prints are added to the print history of the project whose model or plate file has the same name. Mothball only reads the
-        printer's status — it never starts, stops or changes anything, and it talks to the printer directly, not through the internet.
+        printer's status. It never starts, stops or changes anything, and it talks to the printer directly, not through the internet.
       </p>
       {(printers || []).map((p) => (
         <div key={p.id} className="printer-set-row">

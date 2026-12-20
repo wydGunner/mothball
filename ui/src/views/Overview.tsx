@@ -24,7 +24,7 @@ export const MODULES: Record<string, { title: string; fields: FieldDef[] }> = {
   software: { title: 'Software details', fields: [
     { key: 'repoUrl', label: 'Repository URL' }, { key: 'language', label: 'Languages / runtime' },
     { key: 'buildInstructions', label: 'Build instructions', multiline: true }, { key: 'dependencies', label: 'Dependencies', multiline: true },
-    { key: 'releaseHistory', label: 'Release history', multiline: true, placeholder: 'v1.2 — 2026-08-01 — …' },
+    { key: 'releaseHistory', label: 'Release history', multiline: true, placeholder: 'v1.2 (2026-08-01): …' },
   ] },
   game: { title: 'Game details', fields: [
     { key: 'engine', label: 'Engine', placeholder: 'Unity' }, { key: 'engineVersion', label: 'Engine version', placeholder: '6000.0.x' },
@@ -253,7 +253,7 @@ export function Overview({ ctx }: { ctx: ProjectCtx }) {
               <span className="s">{changed.data?.length ? <><b>{changed.data.length} changed</b> since you looked</> : bytes(p.bytes)}</span>
             </button>
             <button className="ov2-card" onClick={() => ctx.openTimeline()} title="Open the Timeline">
-              <span className="k"><LuHistory /> Last change</span><span className="v">{timeline.data?.[0] ? ago(timeline.data[0].at) : '—'}</span>
+              <span className="k"><LuHistory /> Last change</span><span className="v">{timeline.data?.[0] ? ago(timeline.data[0].at) : '-'}</span>
               <span className="s">{timeline.data?.[0]?.summary.replace(/^File changes detected: /, '') || 'Nothing yet'}</span>
             </button>
             <div className="ov2-card" title="Time on this project in the last 7 days (timer, logged time and file activity)">
@@ -280,7 +280,7 @@ export function Overview({ ctx }: { ctx: ProjectCtx }) {
                   <div><b>Is this the same file?</b> <span className="mono">{r.missing.path}</span> disappeared and <span className="mono">{r.candidate.path}</span> appeared <span className="dim">({r.reason})</span>.</div>
                   {r.missing.hasDocs && <div className="dim">Confirming moves its notes and history to the new path.</div>}
                 </div>
-                <button className="btn sm" onClick={async () => { await act(() => call('files.resolveReview', { id: r.id, accept: true }), 'Linked — notes now follow the file'); reviews.reload(); ctx.reload(); }}><LuCircleCheck /> Same file</button>
+                <button className="btn sm" onClick={async () => { await act(() => call('files.resolveReview', { id: r.id, accept: true }), 'Linked. Notes now follow the file'); reviews.reload(); ctx.reload(); }}><LuCircleCheck /> Same file</button>
                 <button className="btn sm" onClick={async () => { await act(() => call('files.resolveReview', { id: r.id, accept: false })); reviews.reload(); ctx.reload(); }}><LuCircleX /> Different</button>
               </div>
             ))}
@@ -491,7 +491,7 @@ export function EditProjectDialog({ ctx, initialTab, onClose }: { ctx: ProjectCt
             <TypeSelect value={ekey} keep={typeKeyOf(p.category, p.module)} onChange={(k) => { setF({ ...f, category: splitKey(k).category }); setModule(withType(module, k)); }} />
           </div>
         </div>
-        <div className="field"><label>Progress — {f.progress}%</label><input type="range" min={0} max={100} step={5} value={f.progress} onChange={(e) => setF({ ...f, progress: Number(e.target.value) })} /></div>
+        <div className="field"><label>Progress: {f.progress}%</label><input type="range" min={0} max={100} step={5} value={f.progress} onChange={(e) => setF({ ...f, progress: Number(e.target.value) })} /></div>
         <div className="grid2">
           <div className="field"><label>Group</label>
             <input className="input" list="pv-groups" value={f.group} maxLength={60} placeholder="e.g. MW2 mods (optional)" onChange={(e) => setF({ ...f, group: e.target.value })} />
@@ -509,7 +509,7 @@ export function EditProjectDialog({ ctx, initialTab, onClose }: { ctx: ProjectCt
             {(mod?.fields || []).filter((x) => !x.multiline).map((x) => (
               <div className="field" key={x.key}><label>{x.label}</label>
                 {x.options
-                  ? <select className="input" value={module[x.key] || ''} onChange={(e) => setModule({ ...module, [x.key]: e.target.value })}>{x.options.map((o) => <option key={o} value={o}>{o ? o.replace(/_/g, ' ').toLowerCase() : '—'}</option>)}</select>
+                  ? <select className="input" value={module[x.key] || ''} onChange={(e) => setModule({ ...module, [x.key]: e.target.value })}>{x.options.map((o) => <option key={o} value={o}>{o ? o.replace(/_/g, ' ').toLowerCase() : '-'}</option>)}</select>
                   : <input className="input" value={module[x.key] || ''} placeholder={x.placeholder} onChange={(e) => setModule({ ...module, [x.key]: e.target.value })} />}
               </div>
             ))}
@@ -524,7 +524,7 @@ export function EditProjectDialog({ ctx, initialTab, onClose }: { ctx: ProjectCt
 
       {tab === 'files' && <>
         <h3 style={{ marginBottom: 6 }}>Keep earlier versions of files</h3>
-        <p className="small muted" style={{ marginTop: 0 }}>Mothball stores a copy whenever a file changes, so you can compare versions and roll back — even without Git. Identical content is only stored once.</p>
+        <p className="small muted" style={{ marginTop: 0 }}>Mothball stores a copy whenever a file changes, so you can compare versions and roll back, even without Git. Identical content is only stored once.</p>
         {pol && <>
           <label className="row small" style={{ marginBottom: 6 }}><input type="checkbox" checked={pol.text} onChange={(e) => setPol({ ...pol, text: e.target.checked })} /> Code, config and text files up to <input className="input" type="number" min={0.1} step={0.5} style={{ width: 70, padding: '2px 6px' }} value={pol.textMaxMb} onChange={(e) => setPol({ ...pol, textMaxMb: Number(e.target.value) })} /> MB</label>
           {pol.keyExts.length > 0 && <label className="row small" style={{ marginBottom: 6 }}><input type="checkbox" checked={pol.keyFiles} onChange={(e) => setPol({ ...pol, keyFiles: e.target.checked })} /> Project files ({pol.keyExts.map((x: string) => '.' + x).join(', ')}) up to <input className="input" type="number" min={1} step={10} style={{ width: 80, padding: '2px 6px' }} value={pol.keyMaxMb} onChange={(e) => setPol({ ...pol, keyMaxMb: Number(e.target.value) })} /> MB</label>}

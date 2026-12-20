@@ -464,7 +464,7 @@ await step('Edit a file in the built-in editor', async () => {
   await ed.focus();
   await page.keyboard.press('Control+End');
   await page.keyboard.type('// edited in Mothball');
-  await page.getByText('Unsaved — Ctrl+S to save').waitFor();
+  await page.getByText('Unsaved (Ctrl+S to save)').waitFor();
   if (shots) await page.screenshot({ path: join(shots, 'x-editor.png') });
   const before = readFileSync(join(omen, 'scripts/mp/_util.gsc'), 'utf8');
   // default save mode asks: Ctrl+S opens Smart Save; Cancel changes nothing
@@ -474,7 +474,7 @@ await step('Edit a file in the built-in editor', async () => {
   await dlg.getByRole('button', { name: 'Cancel' }).click();
   await dlg.waitFor({ state: 'detached' });
   if (readFileSync(join(omen, 'scripts/mp/_util.gsc'), 'utf8') !== before) throw new Error('Cancel wrote the file');
-  await page.getByText('Unsaved — Ctrl+S to save').waitFor();
+  await page.getByText('Unsaved (Ctrl+S to save)').waitFor();
   // neutral name with no description; descriptive once described
   await page.waitForFunction(() => document.activeElement?.closest('.pv-editor') != null); // focus returns to the editor
   await page.keyboard.press('Control+S');
@@ -620,7 +620,7 @@ await step('Version history: search, compare, restore', async () => {
   await page.getByRole('button', { name: /^Backups & versions/ }).click();
   const row = page.locator('.verrow').filter({ hasText: '_before.gsc' });
   await row.waitFor();
-  await page.getByPlaceholder('Search backups — name, description, tags…').fill('timing check');
+  await page.getByPlaceholder('Search backups: name, description, tags…').fill('timing check');
   if (await page.locator('.verrow').count() !== 1) throw new Error('backup search should leave one row');
   await row.getByRole('button', { name: /vs now/ }).click();
   const cmp = page.locator('.modal').filter({ hasText: 'Changes in' });
@@ -640,7 +640,7 @@ await step('Version history: search, compare, restore', async () => {
   const vs = (await api('versions.list', { fileId: fid })).data;
   if (!vs.some((v) => v.reason === 'before-restore' && v.sha256 && !v.isCurrent)) throw new Error('current file was not kept before restoring');
   // the per-file timeline labels sources
-  await page.getByPlaceholder('Search backups — name, description, tags…').fill('');
+  await page.getByPlaceholder('Search backups: name, description, tags…').fill('');
   await page.locator('.seg button').filter({ hasText: 'Timeline' }).click();
   await page.locator('.srcbadge').filter({ hasText: 'Backup' }).first().waitFor();
   await page.locator('.srcbadge').filter({ hasText: 'Git commit' }).first().waitFor();
@@ -1311,7 +1311,7 @@ await step('Restore: check a backup, restore a deleted project file', async () =
   const card = page.locator('.card').filter({ hasText: 'From an exported copy' });
   await card.getByPlaceholder(/Mothball-backup-/).fill(zip);
   await card.getByRole('button', { name: 'Check', exact: true }).click();
-  await card.getByText(/Verified — \d+ files match/).waitFor({ timeout: 60000 });
+  await card.getByText(/Verified: \d+ files match/).waitFor({ timeout: 60000 });
   await card.locator('tr').filter({ hasText: 'OMEN v2' }).getByRole('button', { name: /Restore files/ }).click();
   const m = page.locator('.modal').filter({ hasText: 'Restore files of' });
   await m.getByText(/missing file\(s\) will be recreated/).waitFor();

@@ -282,7 +282,7 @@ export function FilesTab({ ctx }: { ctx: ProjectCtx }) {
           {(groups.data || []).length > 0 && (
             <div className="chips">
               <button className={cx('chip', group === 'all' && 'on')} onClick={() => setGroup('all')}>All files <span>{ctx.project.fileCount}</span></button>
-              {groups.data!.filter((g) => g.count > 0 || group === g.id).map((g) => <button key={g.id} className={cx('chip', group === g.id && 'on')} onClick={() => setGroup(g.id)} title={`${g.hint ? g.hint + ' — ' : ''}${(g.found || []).map((f) => `${f.ext ? '.' + f.ext : '(no extension)'} ${f.count}`).join(' · ')}`}>{g.label} <span>{g.count}</span></button>)}
+              {groups.data!.filter((g) => g.count > 0 || group === g.id).map((g) => <button key={g.id} className={cx('chip', group === g.id && 'on')} onClick={() => setGroup(g.id)} title={`${g.hint ? g.hint + ': ' : ''}${(g.found || []).map((f) => `${f.ext ? '.' + f.ext : '(no extension)'} ${f.count}`).join(' · ')}`}>{g.label} <span>{g.count}</span></button>)}
             </div>
           )}
           <div className="row">
@@ -499,7 +499,7 @@ function FileDetailPanel({ fileId, ctx, onChanged, onEdit, highlightVersion }: {
           {f.meshDimensionsMm && <><span>Mesh bounds</span><span>{f.meshDimensionsMm.join(' × ')} mm</span></>}
           <span>Modified</span><span>{dateTime(f.mtime)}</span>
           <span>First indexed</span><span>{dateTime(f.firstSeen)}</span>
-          <span>SHA-256</span><span className="mono small" title={f.sha256 || ''} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', wordBreak: 'normal' }}>{f.sha256 || '—'}</span>
+          <span>SHA-256</span><span className="mono small" title={f.sha256 || ''} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', wordBreak: 'normal' }}>{f.sha256 || '-'}</span>
         </div>
       </div>
 
@@ -551,7 +551,7 @@ function TocInfo({ f, ctx }: { f: FileDetail; ctx: ProjectCtx }) {
       <h3 style={{ cursor: 'pointer' }} onClick={() => setOpen(!open)}>{open ? <LuChevronDown /> : <LuChevronRight />} Addon <span className="small dim" style={{ fontWeight: 400 }}>{d.files.length} file{d.files.length === 1 ? '' : 's'} in load order{missing.length ? ` · ${missing.length} missing` : ''}</span></h3>
       {open && <>
         {rows.length > 0 && <div className="kv" style={{ marginBottom: 10 }}>{rows.map(([k, v]) => <Fragment key={k}><span>{k}</span><span>{v}</span></Fragment>)}</div>}
-        {missing.length > 0 && <div className="alert bad small" style={{ marginBottom: 8 }}><LuTriangleAlert /> {missing.length === 1 ? 'A file this .toc loads doesn’t exist' : `${missing.length} files this .toc loads don’t exist`} — the game will show a load error.</div>}
+        {missing.length > 0 && <div className="alert bad small" style={{ marginBottom: 8 }}><LuTriangleAlert /> {missing.length === 1 ? 'A file this .toc loads doesn’t exist' : `${missing.length} files this .toc loads don’t exist`}. The game will show a load error.</div>}
         <div className="toclist">
           {d.files.map((x: any, i: number) => (
             <div key={i} className={cx('tocrow', x.status)}>
@@ -589,7 +589,7 @@ function ScriptOutline({ f, ctx }: { f: FileDetail; ctx: ProjectCtx }) {
       {open && (syms.error ? <div className="small muted">{syms.error}</div> : !syms.data ? <div className="small muted">Indexing…</div> : <>
         {incs.length > 0 && <div className="row wrap small" style={{ gap: 4, marginBottom: 8 }}>
           {incs.map((i) => i.targetId
-            ? <button key={i.line} className="chip" title={`Line ${i.line} — open ${i.targetPath}`} onClick={() => go(i.targetId)}>#{i.signature.replace(/^#\w+\s*/, '')}</button>
+            ? <button key={i.line} className="chip" title={`Line ${i.line}: open ${i.targetPath}`} onClick={() => go(i.targetId)}>#{i.signature.replace(/^#\w+\s*/, '')}</button>
             : <span key={i.line} className="chip" style={{ opacity: 0.6 }} title="Not in this project (engine or another mod)">#{i.signature.replace(/^#\w+\s*/, '')}</span>)}
         </div>}
         {(syms.data || []).some((s) => s.kind === 'function') ? <>
@@ -667,7 +667,7 @@ function PrintInfo({ f }: { f: FileDetail }) {
           {plates.length > 0 && <div style={{ marginTop: 8 }}>
             {plates.map((p: any, i: number) => <div key={i} className="small">Plate {p.index || i + 1}: {p.printSeconds ? fmtDuration(p.printSeconds) : ''}{p.weightG ? ` · ${p.weightG.toFixed(1)} g` : ''}</div>)}
           </div>}
-          {!d.sliced && <div className="small dim" style={{ marginTop: 6 }}>Not sliced yet — print time and filament use appear after slicing and saving the project.</div>}
+          {!d.sliced && <div className="small dim" style={{ marginTop: 6 }}>Not sliced yet. Print time and filament use appear after slicing and saving the project.</div>}
           {d.description && <details style={{ marginTop: 6 }}><summary className="small">Model description</summary><div className="small" style={{ whiteSpace: 'pre-wrap', marginTop: 4 }}>{d.description}</div></details>}
         </div>
       </div>
@@ -740,7 +740,7 @@ function TextImagePreview({ f, ctx }: { f: FileDetail; ctx: ProjectCtx }) {
       {open && (!content ? <div className="muted small">Loading…</div>
         : content.error ? <div className="muted small">{content.error}</div>
         : content.img ? <div className="preview img"><img src={content.img} alt={f.name} /></div>
-        : content.binary ? <div className="muted small">Binary file — no preview. Use “Open” to view it in its application.</div>
+        : content.binary ? <div className="muted small">Binary file, no preview. Use “Open” to view it in its application.</div>
         : <><pre className="preview" ref={pre} title={canEdit(f) ? 'Right-click to edit what you highlighted' : undefined} onContextMenu={(e) => previewMenu(e, content.text || '')}>{content.text}</pre>{content.truncated && <div className="small dim">Showing the first 256 KB.</div>}</>)}
     </div>
   );
@@ -782,11 +782,11 @@ function FileHistory({ f, ctx, highlight }: { f: FileDetail; ctx: ProjectCtx; hi
         : <div className="small muted">No changes since it was first indexed ({dateTime(f.firstSeen)}).</div>)}
       {tab === 'git' && (git.error ? <div className="small muted">{git.error}</div> : !git.data ? <div className="small muted">Loading…</div> : git.data.length === 0 ? <div className="small muted">No commits for this file (or the project is not a Git repository).</div> :
         git.data.map((c) => (
-          <div key={c.hash} className="row small" style={{ padding: '4px 0', cursor: 'pointer' }} onClick={async () => { try { const r: any = await call('git.diff', { projectId: ctx.project.id, rev: c.hash, path: c.files.find((x: any) => x.path)?.path || f.path }); setDiff({ title: `${c.short} — ${c.subject}`, text: r.diff }); } catch (e: any) { setDiff({ title: 'Error', text: e.message }); } }}>
+          <div key={c.hash} className="row small" style={{ padding: '4px 0', cursor: 'pointer' }} onClick={async () => { try { const r: any = await call('git.diff', { projectId: ctx.project.id, rev: c.hash, path: c.files.find((x: any) => x.path)?.path || f.path }); setDiff({ title: `${c.short}: ${c.subject}`, text: r.diff }); } catch (e: any) { setDiff({ title: 'Error', text: e.message }); } }}>
             <LuGitCommitHorizontal /><span className="mono dim">{c.short}</span><span className="grow">{c.subject}</span><span className="dim">{c.author} · {ago(c.time)}</span>
           </div>)))}
       {tab === 'revisions' && (!revs.data?.length ? <div className="small muted">No earlier revisions. (A revision is kept when documentation changes after 10+ minutes.)</div> :
-        revs.data.map((r) => <details key={r.id} style={{ padding: '4px 0' }}><summary className="small">{dateTime(r.at)} — {r.purpose || <i>no purpose</i>}</summary><Markdown text={r.notes} /></details>))}
+        revs.data.map((r) => <details key={r.id} style={{ padding: '4px 0' }}><summary className="small">{dateTime(r.at)}: {r.purpose || <i>no purpose</i>}</summary><Markdown text={r.notes} /></details>))}
       {diff && <div style={{ marginTop: 8 }}><div className="row"><b className="small grow">{diff.title}</b><button className="btn ghost sm icon" onClick={() => setDiff(null)}><LuX /></button></div><DiffView text={diff.text} /></div>}
     </div>
   );
@@ -859,12 +859,12 @@ function EditorPane({ fileId, ctx, onClose, onDetails, onSaved, onDirty, wide, o
   const goToDefinition = async (word: string, qualifier: string) => {
     let defs: any[] = [];
     try { defs = await call<any[]>('symbols.find', { projectId: ctx.project.id, name: word, qualifier }); } catch (e: any) { toast(e.message, 'error'); return; }
-    if (!defs.length) { toast(`No function “${word}” is defined in this project's scripts — it may be a built-in engine function or come from another mod.`, 'info'); return; }
+    if (!defs.length) { toast(`No function “${word}” is defined in this project's scripts. It may be a built-in engine function or come from another mod.`, 'info'); return; }
     const preferred = qualifier ? defs.filter((d) => { const stem = d.path.replace(/\.[^.]+$/, '').toLowerCase(); const q = qualifier.replace(/\\/g, '/').toLowerCase(); return stem === q || stem.endsWith('/' + q); }) : [];
     if (defs.length === 1 || preferred.length === 1) return openDef(preferred[0] || defs[0]);
     const box = document.querySelector('.editor-pane .panehead')?.getBoundingClientRect();
     menu({ clientX: (box?.left || 300) + 60, clientY: (box?.bottom || 120) + 4, preventDefault() {} },
-      defs.slice(0, 20).map((d) => ({ label: `${d.signature} — ${d.path}:${d.line}`, onClick: () => openDef(d) })));
+      defs.slice(0, 20).map((d) => ({ label: `${d.signature} · ${d.path}:${d.line}`, onClick: () => openDef(d) })));
   };
   const hoverCache = useRef(new Map<string, string | null>());
   const hover = async (word: string, qualifier: string) => {
@@ -899,8 +899,8 @@ function EditorPane({ fileId, ctx, onClose, onDetails, onSaved, onDirty, wide, o
       setSaved(t);
       const kept = [r.beforeName && `“${r.beforeName}” (before your edits)`, r.afterName && `“${r.afterName}” (what you saved)`].filter(Boolean);
       toast(backup && (backup.backupBefore || backup.backupAfter)
-        ? `Saved with backup${kept.length ? `: ${kept.join(' and ')}` : ''} — see the file’s History`
-        : 'Saved — previous version kept in History', 'success');
+        ? `Saved with backup${kept.length ? `: ${kept.join(' and ')}` : ''}. See the file’s History`
+        : 'Saved. Previous version kept in History', 'success');
       onSaved();
     } catch (e: any) {
       const m = /^CONFLICT:([0-9a-f]{64}):(.*)$/s.exec(e.message);
@@ -926,7 +926,7 @@ function EditorPane({ fileId, ctx, onClose, onDetails, onSaved, onDirty, wide, o
           <div className="row" style={{ gap: 6 }}><b>{info.data?.name || doc.data.path.split('/').pop()}</b>{dirty && <span className="dirty-dot" title="Unsaved changes" />}{doc.data.readonly && <span className="badge">read-only</span>}</div>
           <div className="small dim mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{doc.data.path} · {doc.data.eol.toUpperCase()}{doc.data.bom ? ' · BOM' : ''}</div>
         </div>
-        <span className="small dim" style={{ minWidth: 0, flexShrink: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={dirty ? 'Unsaved — Ctrl+S to save, Ctrl+Shift+S to save with a backup' : undefined}>{saving ? 'Saving…' : dirty ? 'Unsaved — Ctrl+S to save' : 'Saved'}</span>
+        <span className="small dim" style={{ minWidth: 0, flexShrink: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={dirty ? 'Unsaved. Ctrl+S to save, Ctrl+Shift+S to save with a backup' : undefined}>{saving ? 'Saving…' : dirty ? 'Unsaved (Ctrl+S to save)' : 'Saved'}</span>
         <button className="btn sm" disabled={!dirty || saving || doc.data.readonly} onClick={() => setSmart(true)} title="Describe the change and keep a named backup (Ctrl+Shift+S)"><LuShieldCheck /> Save with backup…</button>
         <button className="btn ghost sm icon" title={wide ? 'Show file list' : 'Full width'} onClick={onToggleWide}>{wide ? <LuMinimize2 /> : <LuMaximize2 />}</button>
         <button className="btn primary sm" disabled={!dirty || saving || doc.data.readonly} onClick={requestSave}><LuSave /> Save</button>

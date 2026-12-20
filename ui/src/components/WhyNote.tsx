@@ -42,7 +42,7 @@ export function WhyNote({ note, onSave, placeholder = 'Why did this change? e.g.
         onBlur={save} disabled={saving} />
     </div>
   ) : note && !folded ? (
-    <button className="why-note" title="Why it changed — click to edit" onClick={(e) => { e.stopPropagation(); setEditing(true); }}>
+    <button className="why-note" title="Why it changed. Click to edit" onClick={(e) => { e.stopPropagation(); setEditing(true); }}>
       <span className="why-label">Why</span><span className="why-text">{note}</span><LuPencil className="why-pen" />
     </button>
   ) : null;

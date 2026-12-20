@@ -29,7 +29,7 @@ export function FileDialogsProvider({ children }: { children: ReactNode }) {
               <option value="">Choose a project…</option>{projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
           </div>
-          <div className="field"><label>Folder inside that project (optional)</label><input className="input mono" value={dir} onChange={(e) => setDir(e.target.value)} placeholder="e.g. scripts/mp — empty = project root" /></div>
+          <div className="field"><label>Folder inside that project (optional)</label><input className="input mono" value={dir} onChange={(e) => setDir(e.target.value)} placeholder="e.g. scripts/mp (empty = project root)" /></div>
           {tp && <p className="small muted" style={{ margin: 0 }}>
             The file{req.files.length > 1 ? 's are' : ' is'} copied to <span className="mono">{tp.rootPath}{dir ? '\\' + dir.replace(/\//g, '\\') : ''}</span> and checked, then the original
             {req.files.length > 1 ? 's go' : ' goes'} to the Recycle Bin. Notes, tags and stored versions move along; links to notes/tasks in the old project are removed.

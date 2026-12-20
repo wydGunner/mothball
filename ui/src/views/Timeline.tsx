@@ -90,7 +90,7 @@ export function TimelineTab({ ctx }: { ctx: ProjectCtx }) {
     if (!(await confirm({
       title: `Undo this import of ${b.files.length} file(s)?`, confirm: 'Undo import', danger: true,
       body: <>
-        <p style={{ marginTop: 0 }}>The copies this import created in <span className="mono">/{b.destDir.replace(/^\/+/, '')}</span> are moved to the Recycle Bin — but only those that are still exactly as imported. Files you changed since, and any other files, are left alone. The original source files were never touched.</p>
+        <p style={{ marginTop: 0 }}>The copies this import created in <span className="mono">/{b.destDir.replace(/^\/+/, '')}</span> are moved to the Recycle Bin, but only those that are still exactly as imported. Files you changed since, and any other files, are left alone. The original source files were never touched.</p>
         <ul className="small mono" style={{ maxHeight: 180, overflow: 'auto' }}>{b.files.slice(0, 200).map((f) => <li key={f.path}>{f.path}</li>)}</ul>
       </>,
     }))) return;

@@ -320,7 +320,7 @@ fn valid_sha(s: &str) -> bool {
 /// A friendlier message for a failed write to the backup drive.
 fn drive_error(dest: &Path, e: &std::io::Error) -> String {
     if !dest.is_dir() {
-        return "The backup drive was disconnected during the backup. Nothing was lost — it will finish the next time the drive is connected.".into();
+        return "The backup drive was disconnected during the backup. Nothing was lost. It will finish the next time the drive is connected.".into();
     }
     if matches!(e.raw_os_error(), Some(28) | Some(39) | Some(112)) || e.kind() == std::io::ErrorKind::StorageFull {
         return "The backup drive is full. Free some space on it, or keep fewer backups.".into();
@@ -1114,7 +1114,7 @@ pub fn restore_all(w: With, dest: Option<&Path>, run_id: &str, progress: Progres
         let target = PathBuf::from(&new_root);
         let files = manifest_files(pj);
         if let Err(e) = std::fs::create_dir_all(&target) {
-            errors.push(Json::from(format!("{name}: the folder {} can't be created ({e}) — restore this project later from Settings", projects::display_path(&target))));
+            errors.push(Json::from(format!("{name}: the folder {} can't be created ({e}). Restore this project later from Settings", projects::display_path(&target))));
             done += files.len() as i64;
             continue;
         }
@@ -1255,7 +1255,7 @@ pub fn enqueue(job: Job) -> DbResult<Json> {
     let busy = PROGRESS.lock().map(|p| p.is_some()).unwrap_or(false);
     let mut q = QUEUE.lock().map_err(|_| "busy")?;
     if busy || !q.is_empty() {
-        return Err("The backup drive is busy — wait for the current job to finish".into());
+        return Err("The backup drive is busy. Wait for the current job to finish".into());
     }
     q.push(job);
     Ok(Json::obj().with("queued", true))

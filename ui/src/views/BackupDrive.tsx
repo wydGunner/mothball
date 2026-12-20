@@ -88,7 +88,7 @@ export function BackupDriveCard({ nav }: { nav: Nav }) {
     if (r) {
       setChk(null);
       await act(() => call('drive.runNow'));
-      toast('Backup drive on — the first backup has started', 'success');
+      toast('Backup drive on. The first backup has started', 'success');
       reload();
     }
   };
@@ -121,14 +121,14 @@ export function BackupDriveCard({ nav }: { nav: Nav }) {
           <span>Drive</span><span className="mono">{s.dest}</span>
           <span>Last backup</span><span>{s.lastOk ? <>{ago(s.lastOk)} <span className="dim">({dateTime(s.lastOk)})</span></> : 'Not yet'}</span>
           {last?.ok && <><span>Contains</span><span>{last.files.toLocaleString()} project files and {last.historyItems.toLocaleString()} saved versions{last.newFiles + last.newHistoryItems > 0 ? <span className="dim"> · last run copied {(last.newFiles + last.newHistoryItems).toLocaleString()} new ({bytes(last.bytesCopied)})</span> : <span className="dim"> · nothing new last time</span>}</span></>}
-          {last?.ok && last.carriedOver?.length > 0 && <><span>Not reachable</span><span>{last.carriedOver.join(', ')} — kept from the previous backup</span></>}
-          {last?.ok && last.skippedCount > 0 && <><span>Skipped</span><span title={last.skipped.map((x: any) => `${x.project}/${x.path}: ${x.reason}`).join('\n')}>{last.skippedCount} file(s) — {last.skipped[0]?.reason}{last.skippedCount > 1 ? '…' : ''}</span></>}
+          {last?.ok && last.carriedOver?.length > 0 && <><span>Not reachable</span><span>{last.carriedOver.join(', ')} (kept from the previous backup)</span></>}
+          {last?.ok && last.skippedCount > 0 && <><span>Skipped</span><span title={last.skipped.map((x: any) => `${x.project}/${x.path}: ${x.reason}`).join('\n')}>{last.skippedCount} file(s): {last.skipped[0]?.reason}{last.skippedCount > 1 ? '…' : ''}</span></>}
           {s.available && s.nextRun && <><span>Next</span><span>{s.nextRun <= Date.now() ? 'Soon' : dateTime(s.nextRun)}</span></>}
-          {s.lastVerify && <><span>Last full check</span><span>{ago(s.lastVerify.at)} — {s.lastVerify.ok ? `all ${s.lastVerify.checked.toLocaleString()} files OK` : <span style={{ color: 'var(--bad)' }}>{s.lastVerify.damaged} damaged file(s) removed; the next backup copies them again</span>}</span></>}
+          {s.lastVerify && <><span>Last full check</span><span>{ago(s.lastVerify.at)}: {s.lastVerify.ok ? `all ${s.lastVerify.checked.toLocaleString()} files OK` : <span style={{ color: 'var(--bad)' }}>{s.lastVerify.damaged} damaged file(s) removed; the next backup copies them again</span>}</span></>}
         </div>}
         <div className="row">
           <button className="btn primary" disabled={!!running || !s.available} onClick={() => run('drive.runNow')}>Back up now</button>
-          <button className="btn" disabled={!!running || !s.available} title="Read back every file in the newest backup and check it — slow on big backups" onClick={() => run('drive.verify')}>Check every file</button>
+          <button className="btn" disabled={!!running || !s.available} title="Read back every file in the newest backup and check it. Slow on big backups" onClick={() => run('drive.verify')}>Check every file</button>
           <button className="btn ghost right" onClick={() => setMore((m) => !m)}>{more ? <LuChevronDown /> : <LuChevronRight />} Settings</button>
         </div>
         {more && <div style={{ marginTop: 12 }}>
@@ -225,13 +225,13 @@ function RestoreDialog({ nav, run, dest, onClose }: { nav: Nav; run: any; dest?:
       <button className="btn primary" disabled={!pv.data || !n} onClick={() => start('drive.restoreProject', { projectId: pid, overwrite }, 'Restoring files')}>Restore {n.toLocaleString()} file(s)</button></>}>
       <div className="field"><label>Project</label>
         <select className="input" value={pid} onChange={(e) => { setPid(e.target.value); setOverwrite(false); }}>
-          {run.projects.map((p: any) => <option key={p.id} value={p.id}>{p.name} ({p.files} files){here.has(p.id) ? '' : ' — not in Mothball now'}</option>)}
+          {run.projects.map((p: any) => <option key={p.id} value={p.id}>{p.name} ({p.files} files){here.has(p.id) ? '' : ' (not in Mothball now)'}</option>)}
         </select></div>
       {pv.error ? <div className="alert bad">{pv.error}</div> : !pv.data ? <div className="muted small">Comparing with the files on disk…</div> : <>
         <p style={{ marginTop: 0 }}>Into <span className="mono" style={{ wordBreak: 'break-all' }}>{pv.data.root}</span>{!pv.data.rootExists && ' (this folder will be created)'}:</p>
         <ul className="small">
           <li><b>{pv.data.recreate}</b> missing file(s) will be recreated</li>
-          <li><b>{pv.data.differs}</b> file(s) differ from the backup — {overwrite ? <b>they'll be replaced</b> : 'left as they are'}</li>
+          <li><b>{pv.data.differs}</b> file(s) differ from the backup: {overwrite ? <b>they'll be replaced</b> : 'left as they are'}</li>
           <li><b>{pv.data.same}</b> already match</li>
           <li>Files that aren't in the backup are never touched or deleted</li>
         </ul>

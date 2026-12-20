@@ -285,7 +285,7 @@ function App() {
                 const on = route.view === 'project' && route.id === id;
                 const unsaved = unsavedNames(id).length > 0;
                 return (
-                  <div key={id} role="tab" aria-selected={on} tabIndex={0} className={cx('ptab', on && 'on')} title={p.name + (unsaved ? ' — unsaved changes' : '')}
+                  <div key={id} role="tab" aria-selected={on} tabIndex={0} className={cx('ptab', on && 'on')} title={p.name + (unsaved ? ' (unsaved changes)' : '')}
                     onClick={() => go({ view: 'project', id })} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go({ view: 'project', id }); } }}
                     onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); closeTab(id); } }} onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}>
                     <ProjectIcon category={p.category} icon={p.icon} color={p.color} size={16} />

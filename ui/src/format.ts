@@ -6,7 +6,7 @@ export function bytes(n: number): string {
 }
 
 export function ago(ms?: number | null): string {
-  if (!ms) return '—';
+  if (!ms) return '-';
   const s = (Date.now() - ms) / 1000;
   if (s < 60) return 'just now';
   if (s < 3600) return `${Math.floor(s / 60)}m ago`;
@@ -16,7 +16,7 @@ export function ago(ms?: number | null): string {
 }
 
 export function dateTime(ms?: number | null): string {
-  return ms ? new Date(ms).toLocaleString() : '—';
+  return ms ? new Date(ms).toLocaleString() : '-';
 }
 
 export function day(ms: number): string {

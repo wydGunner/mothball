@@ -63,7 +63,7 @@ export function Welcome({ nav }: { nav: Nav }) {
             <button className="wl-choice" onClick={pick}>
               <LuFolderOpen />
               <b>Add a folder I already have</b>
-              <span>A mod, an edit, a print, a CAD part — any folder. It stays where it is.</span>
+              <span>A mod, an edit, a print, a CAD part: any folder. It stays where it is.</span>
               <LuArrowRight className="go" />
             </button>
             <button className="wl-choice" onClick={() => { setMode('managed'); setName(''); setCategory('general'); }}>
@@ -130,8 +130,8 @@ export function FirstTips() {
     <div className="firsttips" role="note">
       <div className="ft-item"><LuFileText /><span><b>Click a file</b> to write what it’s for. The note follows the file if you rename or move it.</span></div>
       <div className="ft-item"><LuSearch /><span><b>Ctrl K</b> finds any project, file, note or function.</span></div>
-      <div className="ft-item"><LuHistory /><span><b>Timeline</b> shows what changed — including edits you make in other programs.</span></div>
-      <button className="btn ghost sm icon" onClick={done} title="Got it — don’t show again" aria-label="Dismiss tips"><LuX /></button>
+      <div className="ft-item"><LuHistory /><span><b>Timeline</b> shows what changed, including edits you make in other programs.</span></div>
+      <button className="btn ghost sm icon" onClick={done} title="Got it, don’t show again" aria-label="Dismiss tips"><LuX /></button>
     </div>
   );
 }

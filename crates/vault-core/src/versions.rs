@@ -672,7 +672,7 @@ pub fn smart_save(v: &Vault, file_id: &str, text: &str, expected_sha: &str, eol:
         if o.backup_after {
             kept.push(if after_name.is_empty() { "the saved version".to_string() } else { format!("“{after_name}” (saved)") });
         }
-        timeline::add(v, &f.s("project_id"), "version", &format!("Saved {} — backup kept: {}", f.s("name"), kept.join(", ")), o.description.trim(), Some(("file", file_id)), false)?;
+        timeline::add(v, &f.s("project_id"), "version", &format!("Saved {}, backup kept: {}", f.s("name"), kept.join(", ")), o.description.trim(), Some(("file", file_id)), false)?;
     }
     Ok(Json::obj()
         .with("sha256", new_sha)

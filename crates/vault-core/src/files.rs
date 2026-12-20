@@ -1445,14 +1445,14 @@ pub fn undo_import(v: &Vault, batch_id: &str) -> DbResult<Json> {
             continue;
         }
         if sha256_file(&path).ok().as_deref() != Some(sha.as_str()) {
-            kept.push(Json::obj().with("path", rel).with("reason", "changed since the import — kept"));
+            kept.push(Json::obj().with("path", rel).with("reason", "changed since the import, kept"));
             continue;
         }
         if it.get("moved").and_then(|x| x.as_bool()).unwrap_or(false) {
             // put it back where it was; never overwrite something that's there now
             let src = PathBuf::from(it.str_of("source").unwrap_or_default());
             if src.exists() {
-                kept.push(Json::obj().with("path", rel).with("reason", format!("{} exists again — kept both", src.display())));
+                kept.push(Json::obj().with("path", rel).with("reason", format!("{} exists again, kept both", src.display())));
                 continue;
             }
             let back = (|| -> Result<(), String> {
@@ -1775,7 +1775,7 @@ pub fn read_text(v: &Vault, file_id: &str) -> DbResult<Json> {
     let path = safe_join(&root, &f.s("rel_path"))?;
     let md = std::fs::metadata(&path).map_err(|e| e.to_string())?;
     if md.len() > MAX_EDIT_BYTES {
-        return Err(format!("This file is {} MB — too large for the built-in editor. Open it in its own program.", md.len() / 1048576));
+        return Err(format!("This file is {} MB, too large for the built-in editor. Open it in its own program.", md.len() / 1048576));
     }
     let bytes = std::fs::read(&path).map_err(|e| format!("Cannot read the file: {e}"))?;
     if bytes.iter().take(8000).any(|b| *b == 0) {
