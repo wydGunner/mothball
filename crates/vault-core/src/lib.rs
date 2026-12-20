@@ -12,6 +12,7 @@ pub mod deploy;
 pub mod deps;
 pub mod diff;
 pub mod drive;
+pub mod partial;
 pub mod progress;
 pub mod timetravel;
 pub mod files;

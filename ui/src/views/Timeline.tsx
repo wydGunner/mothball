@@ -5,7 +5,7 @@ import { POINT_KINDS, useGoBack, useTimeTravel } from './TimeTravel';
 import { Empty, Modal, useAction, useConfirm, useLoad, useToast } from '../components/common';
 import { bytes, cx, day } from '../format';
 import type { ProjectCtx } from './Project';
-import { CompareDialog, StructuredDiff } from './Versions';
+import { CompareDialog, StructuredDiff, type DiffParts } from './Versions';
 import { WhyNote } from '../components/WhyNote';
 
 interface Change { change: 'added' | 'modified' | 'moved' | 'missing' | 'restored'; fileId: string; path: string; fromPath?: string; from?: string; to?: string }
@@ -25,11 +25,14 @@ function UndoChanges({ entry, onClose, onDone }: { entry: Entry; onClose: () => 
   const plan = useLoad(() => call<{ items: UndoItem[]; listed: number; total: number }>('timeline.undoPlan', { id: entry.id }), [entry.id]);
   const act = useAction();
   const [busy, setBusy] = useState(false);
+  // files left unticked are kept as they are
+  const [off, setOff] = useState<Set<string>>(new Set());
   const items = plan.data?.items || [];
-  const n = items.filter((i) => i.action !== 'skip').length;
+  const can = items.filter((i) => i.action !== 'skip');
+  const n = can.filter((i) => !off.has(i.fileId)).length;
   const go = async () => {
     setBusy(true);
-    const r = await act(() => call<{ done: unknown[]; skipped: unknown[]; errors: { path?: string; error: string }[]; snapshotName: string }>('timeline.undo', { id: entry.id }));
+    const r = await act(() => call<{ done: unknown[]; skipped: unknown[]; errors: { path?: string; error: string }[]; snapshotName: string }>('timeline.undo', { id: entry.id, only: off.size ? can.filter((i) => !off.has(i.fileId)).map((i) => i.fileId) : undefined }));
     setBusy(false);
     if (!r) return;
     const errs = r.errors.length ? ` ${r.errors.length} couldn't be undone: ${r.errors.map((x) => (x.path ? `${x.path}: ` : '') + x.error).join('; ')}` : '';
@@ -49,11 +52,17 @@ function UndoChanges({ entry, onClose, onDone }: { entry: Entry; onClose: () => 
         return (
           <div key={g.action} className={cx('undo-group', g.action === 'skip' && 'skip')}>
             <div className="small"><b>{g.title}</b> <span className="dim">{list.length}{g.hint ? ` · ${g.hint}` : ''}</span></div>
-            {list.map((i) => <div key={i.fileId + i.path} className="undo-item small"><span className="mono">{i.path}</span>{i.reason && <span className="dim"> — {i.reason}</span>}</div>)}
+            {list.map((i) => g.action === 'skip'
+              ? <div key={i.fileId + i.path} className="undo-item small"><span className="mono">{i.path}</span>{i.reason && <span className="dim">: {i.reason}</span>}</div>
+              : <label key={i.fileId + i.path} className="undo-item small row" style={{ gap: 6 }}>
+                <input type="checkbox" checked={!off.has(i.fileId)} onChange={(e) => setOff((o) => { const x = new Set(o); if (e.target.checked) x.delete(i.fileId); else x.add(i.fileId); return x; })} />
+                <span className="mono">{i.path}</span>{i.reason && <span className="dim">: {i.reason}</span>}
+              </label>)}
           </div>
         );
       })}
       {plan.data && plan.data.total > plan.data.listed && <p className="small dim">This entry lists {plan.data.listed} of its {plan.data.total} changes; only those can be undone here.</p>}
+      {can.length > 1 && <p className="small dim">Untick files to keep their changes. To undo only part of one file, close this and use <b>Undo this part</b> in that file's changes.</p>}
       {n > 0 && <p className="small dim" style={{ marginBottom: 0 }}>Before anything changes, Mothball takes a snapshot of the whole project (kept for a week), so you can redo these changes from the Backups tab.</p>}
     </Modal>
   );
@@ -198,6 +207,18 @@ function ChangeList({ changes, total, openFile, onCompare }: { changes: Change[]
 /** Inline diff between two stored contents of one file. */
 export function ChangeDiff({ fileId, from, to, title, openFile, onCompare, why }: { fileId: string; from: string; to: string; title: string; openFile: (id: string) => void; onCompare: (c: CompareReq) => void; why?: string }) {
   const r = useLoad(() => call<any>('versions.compare', { fileId, old: `sha:${from}`, new: `sha:${to}` }), [fileId, from, to]);
+  // which parts of this change can be undone in the file as it is now
+  const [tick, setTick] = useState(0);
+  const plan = useLoad(() => call<any>('versions.partsPlan', { fileId, old: `sha:${from}`, new: `sha:${to}` }).catch(() => null), [fileId, from, to, tick]);
+  const toast = useToast();
+  const act = useAction();
+  const parts: DiffParts | undefined = plan.data && !plan.data.tooLarge && plan.data.blocks.length > 1 ? {
+    states: Object.fromEntries(plan.data.blocks.map((b: any) => [b.i, b.state])),
+    onUndo: async (b, why) => {
+      const res: any = await act(() => call('versions.undoParts', { fileId, old: `sha:${from}`, new: `sha:${to}`, parts: [b], note: why }));
+      if (res) { toast(`Undid part ${b + 1} of ${title.split('/').pop()}. The rest of the change is kept; the file as it was is in its history.`, 'success'); setTick((t) => t + 1); window.dispatchEvent(new CustomEvent('pv:files-changed')); }
+    },
+  } : undefined;
   const full = () => onCompare({ fileId, title, old: `sha:${from}`, new: `sha:${to}`, why });
   if (r.error) return <div className="small muted tl-diffnote">{String(r.error).replace(/^NOT_KEPT:/, '')}</div>;
   const d = r.data;
@@ -215,7 +236,7 @@ export function ChangeDiff({ fileId, from, to, title, openFile, onCompare, why }
           <button className="btn ghost sm" onClick={() => openFile(fileId)}>Open file</button>
         </span>
       </div>
-      {d.kind === 'text' && !d.diff.identical && !d.diff.tooLarge && <StructuredDiff hunks={d.diff.hunks} mode="unified" />}
+      {d.kind === 'text' && !d.diff.identical && !d.diff.tooLarge && <StructuredDiff hunks={d.diff.hunks} mode="unified" parts={parts} />}
     </div>
   );
 }

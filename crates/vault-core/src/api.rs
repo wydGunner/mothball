@@ -287,7 +287,16 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
             ok()
         }
         "timeline.undoPlan" => crate::undo::plan(v, &s(a, "id")?),
-        "timeline.undo" => crate::undo::apply(v, &s(a, "id")?),
+        "timeline.undo" => crate::undo::apply_only(v, &s(a, "id")?, a.get("only").and_then(|x| x.as_arr()).map(|l| l.iter().filter_map(|x| x.as_str().map(String::from)).collect())),
+        "versions.partsPlan" => crate::partial::plan(v, &s(a, "fileId")?, &s(a, "old")?, &s(a, "new")?),
+        "versions.undoParts" => crate::partial::apply(
+            v,
+            &s(a, "fileId")?,
+            &s(a, "old")?,
+            &s(a, "new")?,
+            &a.get("parts").and_then(|x| x.as_arr()).map(|l| l.iter().filter_map(|x| x.as_i64()).map(|n| n as usize).collect::<Vec<_>>()).unwrap_or_default(),
+            &os(a, "note").unwrap_or_default(),
+        ),
         "timeTravel.go" => crate::timetravel::go(v, &s(a, "projectId")?, &s(a, "entryId")?),
         "timeTravel.status" => crate::timetravel::status(v, &s(a, "projectId")?),
         "timeTravel.back" => crate::timetravel::back(v, &s(a, "projectId")?),

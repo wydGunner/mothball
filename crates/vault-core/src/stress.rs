@@ -740,6 +740,58 @@ impl World {
         Ok(())
     }
 
+    /// Undo part of a change: pick a file with two versions, undo one block
+    /// of the change between them, and the file must be exactly that, with
+    /// its previous content kept in history.
+    fn op_undo_part(&mut self) -> R<()> {
+        self.scan()?;
+        let rows = self.v().db.query(
+            "SELECT f.id, f.rel_path FROM files f WHERE f.project_id=? AND f.state='present' AND (SELECT count(*) FROM file_versions v WHERE v.file_id=f.id) >= 2",
+            crate::p![self.pid.as_str()],
+        )?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let f = &rows[self.rng.below(rows.len())];
+        let (fid, rel) = (f.s("id"), f.s("rel_path"));
+        let vers = self.v().db.query("SELECT sha256 FROM file_versions WHERE file_id=? ORDER BY created_at, rowid", crate::p![fid.as_str()])?;
+        let i = 1 + self.rng.below(vers.len() - 1);
+        let (old, new) = (format!("sha:{}", vers[i - 1].s("sha256")), format!("sha:{}", vers[i].s("sha256")));
+        let args = || Json::obj().with("fileId", fid.as_str()).with("old", old.as_str()).with("new", new.as_str());
+        let Ok(plan) = call(self.v(), "versions.partsPlan", args()) else { return Ok(()) }; // not text, too large…
+        let ok: Vec<i64> = plan.get("blocks").and_then(|x| x.as_arr()).cloned().unwrap_or_default().iter().filter(|b| b.str_of("state").as_deref() == Some("ok")).filter_map(|b| b.get("i").and_then(|x| x.as_i64())).collect();
+        if ok.is_empty() {
+            return Ok(());
+        }
+        let k = ok[self.rng.below(ok.len())];
+        let path = self.abs(&rel);
+        let cur = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let (Ok(cur_s), Some(before), Some(after)) = (String::from_utf8(cur.clone()), self.object_text(&old[4..]), self.object_text(&new[4..])) else { return Ok(()) };
+        let want = crate::partial::undo(&before, &after, &cur_s, &[k as usize])?;
+        call(self.v(), "versions.undoParts", args().with("parts", Json::Arr(vec![Json::from(k)])))?;
+        let got = std::fs::read(&path).map_err(|e| e.to_string())?;
+        if got != want.as_bytes() {
+            return Err(format!("undo part: {rel} isn't the expected result"));
+        }
+        let prev = crate::util::sha256_bytes(&cur);
+        if self.v().db.one("SELECT 1 FROM file_versions WHERE file_id=? AND sha256=?", crate::p![fid.as_str(), prev.as_str()])?.is_none() {
+            return Err(format!("undo part: {rel}'s previous content isn't in its history"));
+        }
+        // the same part can't be undone twice
+        if call(self.v(), "versions.undoParts", args().with("parts", Json::Arr(vec![Json::from(k)]))).is_ok() {
+            return Err(format!("undo part: part {k} of {rel} could be undone twice"));
+        }
+        self.truth.insert(rel, got);
+        self.checks += 3;
+        self.bump("undo part of a change");
+        self.scan()
+    }
+
+    fn object_text(&self, sha: &str) -> Option<String> {
+        let p = crate::versions::object_path(self.v(), sha).ok()?;
+        String::from_utf8(std::fs::read(p).ok()?).ok()
+    }
+
     fn op_prune(&mut self) -> R<()> {
         let keep = 1 + self.rng.below(3) as i64;
         call(self.v(), "versions.prune", Json::obj().with("projectId", self.pid.as_str()).with("keep", keep))?;
@@ -1018,7 +1070,7 @@ impl World {
             ("create", 16), ("modify", 18), ("rename", 7), ("delete outside", 4), ("delete in app", 3), ("restore deleted", 3),
             ("editor save", 8), ("backup a file", 10), ("restore a version", 10), ("snapshot", 3), ("restore a snapshot", 3),
             ("backup + restore", 1), ("prune", 2), ("reopen", 2), ("scan", 10),
-            ("game output", 6), ("ignore game folder", 1), ("rename onto old name", 3), ("expire snapshots", 2), ("undo batch", 3), ("update from download", 3), ("backup drive + restore", 2), ("time travel + back to now", 3),
+            ("game output", 6), ("ignore game folder", 1), ("rename onto old name", 3), ("expire snapshots", 2), ("undo batch", 3), ("update from download", 3), ("backup drive + restore", 2), ("time travel + back to now", 3), ("undo part of a change", 4),
         ];
         let total: u64 = ops.iter().map(|x| x.1).sum();
         let mut r = self.rng.next() % total;
@@ -1053,6 +1105,7 @@ impl World {
             "update from download" => self.op_update_from_download(),
             "backup drive + restore" => self.op_drive_roundtrip(),
             "time travel + back to now" => self.op_time_travel(),
+            "undo part of a change" => self.op_undo_part(),
             _ => { self.bump("scan"); self.scan() }
         }?;
         Ok(which)

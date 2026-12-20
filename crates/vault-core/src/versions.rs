@@ -314,7 +314,7 @@ pub fn list(v: &Vault, file_id: &str) -> DbResult<Json> {
 }
 
 /// A side of a comparison: a stored version id, or "current" (the file on disk).
-fn side(v: &Vault, file_id: &str, which: &str) -> DbResult<(PathBuf, String, i64, String)> {
+pub(crate) fn side(v: &Vault, file_id: &str, which: &str) -> DbResult<(PathBuf, String, i64, String)> {
     if which == "current" {
         let f = v.db.one("SELECT * FROM files WHERE id=?", p![file_id])?.ok_or("File not found")?;
         if f.s("state") != "present" {

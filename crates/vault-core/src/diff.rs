@@ -111,6 +111,18 @@ pub fn diff_json(old: &str, new: &str, context: usize) -> Json {
     let Some(ops) = diff_lines(&a, &b) else {
         return Json::obj().with("identical", false).with("tooLarge", true).with("added", Json::Null).with("removed", Json::Null).with("hunks", Json::Arr(vec![]));
     };
+    // which change block each changed line belongs to (the same blocks
+    // "Undo this part" works on: runs of consecutive changed lines)
+    let mut block_of = vec![usize::MAX; ops.len()];
+    let mut nb = 0usize;
+    for (k, o) in ops.iter().enumerate() {
+        if o.0 != Op::Eq {
+            if k > 0 && ops[k - 1].0 == Op::Eq || k == 0 {
+                nb += 1;
+            }
+            block_of[k] = nb - 1;
+        }
+    }
     let added = ops.iter().filter(|o| o.0 == Op::Add).count();
     let removed = ops.iter().filter(|o| o.0 == Op::Del).count();
     // group into hunks
@@ -129,10 +141,11 @@ pub fn diff_json(old: &str, new: &str, context: usize) -> Json {
         .map(|&(s, e)| {
             let lines: Vec<Json> = ops[s..e]
                 .iter()
-                .map(|&(op, i, j)| match op {
+                .enumerate()
+                .map(|(k, &(op, i, j))| match op {
                     Op::Eq => Json::obj().with("t", " ").with("text", a[i]).with("o", i + 1).with("n", j + 1),
-                    Op::Del => Json::obj().with("t", "-").with("text", a[i]).with("o", i + 1).with("n", Json::Null),
-                    Op::Add => Json::obj().with("t", "+").with("text", b[j]).with("o", Json::Null).with("n", j + 1),
+                    Op::Del => Json::obj().with("t", "-").with("text", a[i]).with("o", i + 1).with("n", Json::Null).with("b", block_of[s + k]),
+                    Op::Add => Json::obj().with("t", "+").with("text", b[j]).with("o", Json::Null).with("n", j + 1).with("b", block_of[s + k]),
                 })
                 .collect();
             Json::obj().with("lines", Json::Arr(lines))

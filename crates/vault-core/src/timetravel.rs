@@ -74,6 +74,7 @@ pub fn blocks(cmd: &str) -> bool {
             | "snapshots.create"
             | "snapshots.restore"
             | "timeline.undo"
+            | "versions.undoParts"
             | "git.commit"
             | "git.pull"
             | "drive.restoreProject"

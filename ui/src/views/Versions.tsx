@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { LuSave, LuChevronDown, LuChevronUp, LuGitCompareArrows, LuUndo2, LuTrash2, LuColumns2, LuRows3, LuSearch, LuDownload, LuPencilLine, LuShieldCheck, LuTag } from 'react-icons/lu';
 import { call, pickFolder, isTauri, revealPath } from '../ipc';
 import { Modal, TagInput, useAction, useConfirm, useLoad, useToast } from '../components/common';
@@ -213,9 +213,12 @@ function BinaryCompare({ r }: { r: any }) {
   );
 }
 
-interface DLine { t: ' ' | '+' | '-'; text: string; o?: number; n?: number }
+interface DLine { t: ' ' | '+' | '-'; text: string; o?: number; n?: number; b?: number }
 
-export function StructuredDiff({ hunks, mode }: { hunks: { lines: DLine[] }[]; mode: 'unified' | 'split' }) {
+/** Undo single change blocks from a diff: the state of each, and the action. */
+export interface DiffParts { states: Record<number, string>; onUndo: (b: number, why: string) => Promise<void> }
+
+export function StructuredDiff({ hunks, mode, parts }: { hunks: { lines: DLine[] }[]; mode: 'unified' | 'split'; parts?: DiffParts }) {
   const rows = useMemo(() => {
     if (mode === 'unified') return null;
     return hunks.map((h) => {
@@ -238,14 +241,20 @@ export function StructuredDiff({ hunks, mode }: { hunks: { lines: DLine[] }[]; m
           {hi > 0 && <div className="hunksep">⋯</div>}
           {mode === 'unified'
             ? h.lines.map((l, i) => (
-              <div key={i} className={cx('dl', l.t === '+' && 'add', l.t === '-' && 'del')}>
-                <span className="ln">{l.o ?? ''}</span><span className="ln">{l.n ?? ''}</span><span className="mk">{l.t}</span><span className="tx">{l.text || ' '}</span>
-              </div>))
+              <Fragment key={i}>
+                {parts && l.b !== undefined && h.lines[i - 1]?.b !== l.b && <PartBar b={l.b} parts={parts} />}
+                <div className={cx('dl', l.t === '+' && 'add', l.t === '-' && 'del')}>
+                  <span className="ln">{l.o ?? ''}</span><span className="ln">{l.n ?? ''}</span><span className="mk">{l.t}</span><span className="tx">{l.text || ' '}</span>
+                </div>
+              </Fragment>))
             : rows![hi].map((r, i) => (
-              <div key={i} className="dl sbs">
+              <Fragment key={i}>
+              {parts && (r.l?.b ?? r.r?.b) !== undefined && (rows![hi][i - 1]?.l?.b ?? rows![hi][i - 1]?.r?.b) !== (r.l?.b ?? r.r?.b) && <PartBar b={(r.l?.b ?? r.r?.b)!} parts={parts} />}
+              <div className="dl sbs">
                 <span className={cx('half', r.l?.t === '-' && 'del', !r.l && 'blank')}><span className="ln">{r.l?.o ?? ''}</span><span className="tx">{r.l ? r.l.text || ' ' : ''}</span></span>
                 <span className={cx('half', r.r?.t === '+' && 'add', !r.r && 'blank')}><span className="ln">{r.r?.n ?? ''}</span><span className="tx">{r.r ? r.r.text || ' ' : ''}</span></span>
-              </div>))}
+              </div>
+              </Fragment>))}
         </div>
       ))}
     </div>
@@ -334,3 +343,31 @@ export function RevealButton({ open, onClick, label }: { open: boolean; onClick:
 }
 
 export { LuSave };
+
+const PART_STATE: Record<string, string> = {
+  already: 'Already undone',
+  changed: "Changed since, so it can't be put back safely. Edit it by hand.",
+  unclear: "Only adds or removes a line identical to the one next to it, and the file changed since: Mothball can't tell if it's already undone. Edit it by hand.",
+};
+
+/** Above each change block: "Undo this part", with an optional why. */
+function PartBar({ b, parts }: { b: number; parts: DiffParts }) {
+  const [asking, setAsking] = useState(false);
+  const [why, setWhy] = useState('');
+  const [busy, setBusy] = useState(false);
+  const st = parts.states[b];
+  const go = async () => { setBusy(true); try { await parts.onUndo(b, why); setAsking(false); setWhy(''); } finally { setBusy(false); } };
+  return (
+    <div className={cx('partbar', st && st !== 'ok' && 'off')}>
+      <span className="partbar-n">Part {b + 1}</span>
+      {st === 'ok' && !asking && <button className="btn ghost sm" onClick={() => setAsking(true)} title="Put just these lines back the way they were, keep the rest of the change"><LuUndo2 size={13} /> Undo this part</button>}
+      {st === 'ok' && asking && <span className="row grow" style={{ gap: 6 }}>
+        <input className="input sm grow" autoFocus placeholder="Why? (optional, shown in the Timeline)" value={why} onChange={(e) => setWhy(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' && !busy) go(); if (e.key === 'Escape') setAsking(false); }} />
+        <button className="btn primary sm" disabled={busy} onClick={go}>Undo part {b + 1}</button>
+        <button className="btn ghost sm" onClick={() => setAsking(false)}>Cancel</button>
+      </span>}
+      {st && st !== 'ok' && <span className="small dim">{PART_STATE[st] || st}</span>}
+    </div>
+  );
+}

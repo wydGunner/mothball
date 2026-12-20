@@ -347,6 +347,65 @@ await step('Timeline: "Undo these changes" puts a batch of outside changes back,
   await page.locator('.filerow').filter({ hasText: 'weapon_tuner.gsc' }).click();
 });
 
+await step('Undo these changes: untick a file to keep its change', async () => {
+  const a = join(omen, 'scripts/mp/weapon_tuner.gsc'), b = join(omen, 'scripts/mp/_util.gsc');
+  const a0 = readFileSync(a, 'utf8'), b0 = readFileSync(b, 'utf8');
+  writeFileSync(a, a0 + '// keep me\n'); writeFileSync(b, b0 + '// undo me\n');
+  for (const f of [a, b]) execFileSync(process.execPath, ['-e', `require('fs').utimesSync(${JSON.stringify(f)}, new Date(), new Date(Date.now()+13000))`]);
+  await toastGone();
+  await page.getByRole('button', { name: 'Rescan' }).click();
+  await page.locator('.toast').filter({ hasText: /2 modified/ }).waitFor();
+  await page.getByRole('tab', { name: /Timeline/ }).click();
+  const entry = page.locator('.tlitem').filter({ hasText: 'File changes detected: 2 modified' }).first();
+  await entry.locator('.tl-toggle').click();
+  await entry.getByRole('button', { name: 'Undo these changes…' }).click();
+  const m = page.locator('.modal').filter({ hasText: 'Undo these changes' });
+  await m.getByText(/Untick files to keep their changes/).waitFor();
+  await m.locator('label.undo-item').filter({ hasText: 'weapon_tuner.gsc' }).locator('input').uncheck();
+  await m.getByRole('button', { name: 'Undo 1 change', exact: true }).click();
+  await page.locator('.toast').filter({ hasText: /Undid 1 change\./ }).waitFor();
+  if (readFileSync(b, 'utf8') !== b0) throw new Error('_util.gsc was not put back');
+  if (readFileSync(a, 'utf8') !== a0 + '// keep me\n') throw new Error('the unticked weapon_tuner.gsc was changed');
+  await page.getByRole('tab', { name: /Files/ }).click();
+});
+
+await step('Undo just one part of a change, keep the rest and later edits', async () => {
+  const f = join(omen, 'scripts/mp/profile.gsc');
+  const L = (u, p, extra = '') => ['init() {', '  level.x = 1;', u, '  level.y = 2;', '  level.z = 3;', '  level.w = 4;', p, '  level.v = 5;', '}', extra].join('\n');
+  writeFileSync(f, L('  setUsername(old);', '  setAvatar(old);'));
+  await toastGone();
+  await page.getByRole('button', { name: 'Rescan' }).click();
+  await page.locator('.filerow').filter({ hasText: 'profile.gsc' }).waitFor();
+  // one edit changes the username code and the avatar code
+  writeFileSync(f, L('  setUsername(broken);', '  setAvatar(new);'));
+  execFileSync(process.execPath, ['-e', `require('fs').utimesSync(${JSON.stringify(f)}, new Date(), new Date(Date.now()+15000))`]);
+  await page.getByRole('button', { name: 'Rescan' }).click();
+  await page.locator('.filerow').filter({ hasText: 'profile.gsc' }).filter({ has: page.locator('.badge', { hasText: /^v2$/ }) }).waitFor();
+  // and a later edit somewhere else
+  writeFileSync(f, L('  setUsername(broken);', '  setAvatar(new);', '// later'));
+  execFileSync(process.execPath, ['-e', `require('fs').utimesSync(${JSON.stringify(f)}, new Date(), new Date(Date.now()+17000))`]);
+  await page.getByRole('button', { name: 'Rescan' }).click();
+  await page.locator('.filerow').filter({ hasText: 'profile.gsc' }).filter({ has: page.locator('.badge', { hasText: /^v3$/ }) }).click();
+  await page.getByRole('button', { name: 'Timeline', exact: true }).click();
+  const diffBtn = page.locator('.tline').getByRole('button', { name: 'Show changes' });
+  await diffBtn.nth(1).click(); // the older change: v1 → v2
+  const d = page.locator('.tline .tl-diff').filter({ hasText: 'setUsername(broken)' });
+  await d.locator('.partbar').nth(1).waitFor();
+  if (shots) { await toastGone(); await d.locator('.partbar').first().scrollIntoViewIfNeeded(); await page.screenshot({ path: join(shots, 'x-undo-part.png') }); }
+  await d.locator('.partbar').filter({ hasText: 'Part 1' }).getByRole('button', { name: 'Undo this part' }).click();
+  await d.getByPlaceholder(/Why\?/).fill('username edit broke login');
+  await d.getByRole('button', { name: 'Undo part 1' }).click();
+  await page.locator('.toast').filter({ hasText: /Undid part 1 of profile\.gsc/ }).waitFor();
+  const want = L('  setUsername(old);', '  setAvatar(new);', '// later');
+  if (readFileSync(f, 'utf8') !== want) throw new Error('profile.gsc is not "username back, avatar and later edit kept":\n' + readFileSync(f, 'utf8'));
+  await page.locator('.tline .tl-diff').filter({ hasText: 'setUsername(broken)' }).locator('.partbar').filter({ hasText: 'Already undone' }).waitFor();
+  await page.getByRole('tab', { name: /Timeline/ }).click();
+  await page.locator('.tlitem').filter({ hasText: 'Undid 1 part of scripts/mp/profile.gsc' }).first().waitFor();
+  await page.locator('.tlitem').filter({ hasText: 'username edit broke login' }).first().waitFor();
+  await page.getByRole('tab', { name: /Files/ }).click();
+  await page.locator('.filerow').filter({ hasText: 'weapon_tuner.gsc' }).click();
+});
+
 await step('Git history for the file', async () => {
   await page.getByRole('button', { name: 'Git commits' }).click();
   await page.getByText('Add player connect hook').waitFor();

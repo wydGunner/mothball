@@ -994,3 +994,10 @@ button.ov2-card:focus-visible { outline: 2px solid var(--accent); outline-offset
 .ttbar-ic { color: var(--accent); flex: none; }
 .ttbar-t { display: flex; gap: 6px; min-width: 0; white-space: nowrap; }
 .ttbar .seg button { display: inline-flex; align-items: center; gap: 4px; }
+
+/* undo one part of a change */
+.partbar { display: flex; align-items: center; gap: 8px; padding: 3px 8px; margin-top: 2px; background: var(--bg1); border-left: 2px solid var(--accent); font-size: 12px; }
+.partbar.off { border-left-color: var(--line2); }
+.partbar-n { color: var(--fg2); font-weight: 600; flex: none; }
+.partbar .btn.sm { height: 24px; }
+.input.sm { height: 26px; padding: 2px 8px; font-size: 12.5px; }

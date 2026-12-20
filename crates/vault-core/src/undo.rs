@@ -113,8 +113,13 @@ pub fn plan(v: &Vault, entry_id: &str) -> DbResult<Json> {
 /// done exactly. Returns what was done, what was skipped (with reasons) and
 /// any errors, plus the snapshot to go back to.
 pub fn apply(v: &Vault, entry_id: &str) -> DbResult<Json> {
+    apply_only(v, entry_id, None)
+}
+
+/// [`apply`] for only some of the entry's files (by file id); None: all.
+pub fn apply_only(v: &Vault, entry_id: &str, only: Option<Vec<String>>) -> DbResult<Json> {
     let (head, items) = plan_items(v, entry_id)?;
-    let todo: Vec<&Item> = items.iter().filter(|i| i.action != "skip").collect();
+    let todo: Vec<&Item> = items.iter().filter(|i| i.action != "skip" && only.as_ref().map(|o| o.contains(&i.file_id)).unwrap_or(true)).collect();
     if todo.is_empty() {
         return Err("Nothing in this entry can be undone".into());
     }
