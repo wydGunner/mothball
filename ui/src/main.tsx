@@ -8,7 +8,7 @@ import { ToastProvider, ConfirmProvider, ContextMenuProvider, PromptProvider, Pr
 import { Dashboard, NewProjectDialog } from './views/Dashboard';
 import { ProjectView, type Tab } from './views/Project';
 import { SearchView } from './views/Search';
-import { SettingsView } from './views/Settings';
+import { SettingsView, missedText } from './views/Settings';
 import { DriveWarning } from './views/BackupDrive';
 import { NewTabButton } from './components/TabMenus';
 import { BusyCard } from './components/BusyCard';
@@ -194,7 +194,9 @@ function App() {
     const toast = (m: string, k: any) => toastRef.current(m, k);
     const tick = () => call<any>('backup.runDue').then((r) => {
       if (!r.ran) return;
-      if (r.result.ok) toast(`Scheduled backup saved${r.removed?.length ? ` (${r.removed.length} older scheduled backup(s) removed as configured)` : ''}`, 'success');
+      const missed = missedText(r.result);
+      if (missed) toast(`Scheduled backup saved, but not fully copied: ${missed}`, 'error');
+      else if (r.result.ok) toast(`Scheduled backup saved${r.removed?.length ? ` (${r.removed.length} older scheduled backup(s) removed as configured)` : ''}`, 'success');
       else toast(`Scheduled backup failed: ${r.result.error}`, 'error');
     }).catch(() => {});
     const first = setTimeout(tick, 8000);

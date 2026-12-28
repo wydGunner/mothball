@@ -20,6 +20,9 @@ use crate::util::{atomic_write, now_ms, safe_join, sha256_file, slugify};
 use crate::{p, schema, Vault};
 use std::path::{Path, PathBuf};
 
+/// Start of the reason given for files left out by the size limit.
+const OVER_LIMIT: &str = "larger than ";
+
 fn md_escape_title(s: &str) -> String {
     s.replace(['\n', '\r'], " ")
 }
@@ -154,7 +157,7 @@ pub fn create_opts(v: &Vault, dest: &Path, project_id: Option<&str>, o: Opts) ->
                     for f in v.db.query("SELECT rel_path, size, sha256 FROM files WHERE project_id=? AND state='present' ORDER BY rel_path", p![id.clone()])? {
                         let rel = f.s("rel_path");
                         if f.i("size") as f64 > o.max_file_mb * 1_048_576.0 {
-                            skipped_files.push(Json::obj().with("project", pname.as_str()).with("path", rel.as_str()).with("reason", format!("larger than {} MB", o.max_file_mb)));
+                            skipped_files.push(Json::obj().with("project", pname.as_str()).with("path", rel.as_str()).with("reason", format!("{OVER_LIMIT}{} MB", o.max_file_mb)));
                             continue;
                         }
                         let src = safe_join(&rootp, &rel)?;
@@ -618,13 +621,19 @@ pub fn run_due(v: &Vault, force: bool) -> DbResult<Json> {
     };
     let res = create_opts(v, &dest, None, o);
     let mut removed = Vec::new();
+    let mut held = 0;
     let result = match &res {
         Ok(r) => {
             let keep = s.get("keep").and_then(|x| x.as_i64()).unwrap_or(0);
             if keep > 0 {
-                removed = prune_auto(&dest, keep as usize);
+                let projects: Vec<String> = v.db.query("SELECT id FROM projects", p![])?.iter().map(|r| r.s("id")).collect();
+                let made = r.str_of("path").map(PathBuf::from);
+                (removed, held) = prune_auto(&dest, keep as usize, made.as_deref(), &projects);
             }
+            let skipped = r.get("skipped").and_then(|x| x.as_arr()).cloned().unwrap_or_default();
             Json::obj().with("ok", true).with("path", r.get("path").cloned().unwrap_or(Json::Null)).with("removedOld", removed.len() as i64)
+                .with("incomplete", incomplete_projects(&skipped))
+                .with("keptForFiles", held)
         }
         Err(e) => Json::obj().with("ok", false).with("error", e.as_str()),
     };
@@ -636,30 +645,103 @@ pub fn run_due(v: &Vault, force: bool) -> DbResult<Json> {
     Ok(Json::obj().with("ran", true).with("result", result).with("removed", Json::Arr(removed.into_iter().map(Json::from).collect())))
 }
 
-/// Deletes the oldest automatic backups beyond `keep`. Only touches entries
-/// named Mothball-backup-…-auto (or ProjectVault-backup-…-auto, made before
-/// the rename) whose manifest says they're automatic.
-fn prune_auto(dest: &Path, keep: usize) -> Vec<String> {
+/// Reasons a project's files couldn't all be copied, from a backup's
+/// `skippedProjectFiles`. Files over the size limit are left out on purpose, so
+/// they don't count.
+fn not_copied(skipped: &[Json]) -> Vec<&Json> {
+    skipped.iter().filter(|x| !x.str_of("reason").unwrap_or_default().starts_with(OVER_LIMIT)).collect()
+}
+
+/// One entry per project whose files couldn't all be copied.
+fn incomplete_projects(skipped: &[Json]) -> Json {
+    let mut out: Vec<(String, i64, String)> = Vec::new();
+    for x in not_copied(skipped) {
+        let name = x.str_of("project").unwrap_or_default();
+        match out.iter_mut().find(|(n, _, _)| *n == name) {
+            Some(e) => e.1 += 1,
+            None => out.push((name, 1, x.str_of("reason").unwrap_or_default())),
+        }
+    }
+    Json::Arr(out.into_iter().map(|(n, c, r)| Json::obj().with("project", n).with("count", c).with("reason", r)).collect())
+}
+
+struct AutoBackup {
+    name: String,
+    path: PathBuf,
+    created: i64,
+    /// projects with at least one file copied
+    with_files: Vec<String>,
+    /// of those, the ones where every file was copied
+    complete: Vec<String>,
+}
+
+fn auto_backups(dest: &Path) -> Vec<AutoBackup> {
     let Ok(rd) = std::fs::read_dir(dest) else { return vec![] };
-    let mut autos: Vec<(String, PathBuf)> = rd
+    let mut autos: Vec<AutoBackup> = rd
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
             let stem = name.trim_end_matches(".zip");
-            ((name.starts_with("Mothball-backup-") || name.starts_with("ProjectVault-backup-")) && stem.trim_end_matches('_').ends_with("-auto")).then(|| (name, e.path()))
+            if !((name.starts_with("Mothball-backup-") || name.starts_with("ProjectVault-backup-")) && stem.trim_end_matches('_').ends_with("-auto")) {
+                return None;
+            }
+            let m = Src::open(&e.path()).and_then(|mut s| s.manifest()).ok()?;
+            if !m.get("automatic").and_then(|x| x.as_bool()).unwrap_or(false) {
+                return None;
+            }
+            let skipped = m.get("skippedProjectFiles").and_then(|x| x.as_arr()).cloned().unwrap_or_default();
+            let bad: Vec<String> = not_copied(&skipped).iter().map(|x| x.str_of("project").unwrap_or_default()).collect();
+            let (mut with_files, mut complete) = (Vec::new(), Vec::new());
+            for pj in m.get("projects").and_then(|x| x.as_arr()).cloned().unwrap_or_default() {
+                let id = pj.str_of("id").unwrap_or_default();
+                if pj.get("files").and_then(|x| x.as_i64()).unwrap_or(0) == 0 {
+                    continue;
+                }
+                if !bad.contains(&pj.str_of("name").unwrap_or_default()) {
+                    complete.push(id.clone());
+                }
+                with_files.push(id);
+            }
+            Some(AutoBackup { created: m.get("createdAt").and_then(|x| x.as_i64()).unwrap_or(0), path: e.path(), name, with_files, complete })
         })
-        .filter(|(_, p)| Src::open(p).and_then(|mut s| s.manifest()).map(|m| m.get("automatic").and_then(|x| x.as_bool()).unwrap_or(false)).unwrap_or(false))
         .collect();
-    autos.sort();
+    // by when they were made, not by name: "ProjectVault-…" sorts after "Mothball-…"
+    autos.sort_by(|a, b| (a.created, &a.name).cmp(&(b.created, &b.name)));
+    autos
+}
+
+/// Deletes the oldest automatic backups beyond `keep`. Only touches entries
+/// named Mothball-backup-…-auto (or ProjectVault-backup-…-auto, made before
+/// the rename) whose manifest says they're automatic.
+///
+/// Never deletes the backup just made, nor the newest one that still holds a
+/// project's files: when a project's drive is unplugged, the new backups don't
+/// have them. `projects` are the projects in the vault now.
+///
+/// Returns the names removed, and how many are kept only for that reason.
+fn prune_auto(dest: &Path, keep: usize, just_made: Option<&Path>, projects: &[String]) -> (Vec<String>, i64) {
+    let autos = auto_backups(dest);
     let n = autos.len().saturating_sub(keep);
-    let mut removed = Vec::new();
-    for (name, p) in autos.into_iter().take(n) {
-        let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+    let mut needed: Vec<&Path> = Vec::new();
+    for pid in projects {
+        needed.extend(autos.iter().rev().find(|a| a.with_files.contains(pid)).map(|a| a.path.as_path()));
+        needed.extend(autos.iter().rev().find(|a| a.complete.contains(pid)).map(|a| a.path.as_path()));
+    }
+    let (mut removed, mut held) = (Vec::new(), 0);
+    for a in &autos[..n] {
+        if Some(a.path.as_path()) == just_made {
+            continue;
+        }
+        if needed.contains(&a.path.as_path()) {
+            held += 1;
+            continue;
+        }
+        let r = if a.path.is_dir() { std::fs::remove_dir_all(&a.path) } else { std::fs::remove_file(&a.path) };
         if r.is_ok() {
-            removed.push(name);
+            removed.push(a.name.clone());
         }
     }
-    removed
+    (removed, held)
 }
 
 #[cfg(test)]
@@ -748,5 +830,110 @@ mod tests {
         assert_eq!(v2.db.scalar_i64("SELECT count(*) FROM notes WHERE title='Added after backup'", p![]).unwrap(), 0);
         assert!(std::fs::read_dir(data_dir.join("backups")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("before-restore-")));
     }
-}
 
+    fn linked(v: &Vault, name: &str, dir: &Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("a.txt"), name).unwrap();
+        let pid = crate::projects::create(v, crate::projects::NewProject { name: name.into(), description: "".into(), category: "software".into(), status: "".into(), link_path: Some(dir.to_path_buf()), module: Json::obj() }).unwrap().str_of("id").unwrap();
+        crate::files::scan(v, &pid).unwrap();
+        pid
+    }
+    fn autos_with(dest: &Path, pid: &str) -> usize {
+        auto_backups(dest).iter().filter(|a| a.with_files.iter().any(|p| p == pid)).count()
+    }
+    fn scheduled(t: &TempDir, v: &Vault, keep: i64, zip: bool) -> PathBuf {
+        let dest = t.path().join("bk");
+        std::fs::create_dir_all(&dest).unwrap();
+        schedule_set(v, &Json::obj().with("enabled", true).with("dest", dest.to_string_lossy().to_string()).with("includeFiles", true).with("keep", keep).with("zip", zip)).unwrap();
+        dest
+    }
+
+    /// A project on an unplugged drive: its last good backup must survive
+    /// cleanup, however many backups are made without it, and the run says so.
+    #[test]
+    fn cleanup_keeps_the_last_backup_of_an_unreachable_project() {
+        for zip in [false, true] {
+            let (t, v) = vault();
+            let usb = t.path().join("usb");
+            let gone = linked(&v, "On USB", &usb);
+            let here = linked(&v, "Here", &t.path().join("here"));
+            let dest = scheduled(&t, &v, 2, zip);
+            let r = run_due(&v, true).unwrap();
+            assert_eq!(r.get("result").unwrap().get("incomplete").unwrap().as_arr().unwrap().len(), 0);
+            std::fs::rename(&usb, t.path().join("unplugged")).unwrap();
+            for _ in 0..4 {
+                let res = run_due(&v, true).unwrap().get("result").unwrap().clone();
+                assert_eq!(res.get("ok").unwrap().as_bool(), Some(true));
+                let inc = res.get("incomplete").unwrap().as_arr().unwrap().clone();
+                assert_eq!(inc.len(), 1);
+                assert_eq!(inc[0].str_of("project").as_deref(), Some("On USB"));
+            }
+            assert_eq!(autos_with(&dest, &gone), 1, "last good copy kept");
+            assert_eq!(auto_backups(&dest).len(), 3, "newest 2 + the one still needed");
+            assert_eq!(autos_with(&dest, &here), 3);
+            let last = schedule_get(&v).unwrap().get("lastResult").unwrap().clone();
+            assert_eq!(last.get("keptForFiles").unwrap().as_i64(), Some(1));
+            // the kept backup really brings the file back
+            let good = auto_backups(&dest).into_iter().find(|a| a.with_files.contains(&gone)).unwrap().path;
+            restore_files(&v, &good, &gone, false).unwrap();
+            assert_eq!(std::fs::read_to_string(usb.join("a.txt")).unwrap(), "On USB");
+            // reachable again: two complete backups later the extra one goes
+            run_due(&v, true).unwrap();
+            run_due(&v, true).unwrap();
+            assert_eq!(auto_backups(&dest).len(), 2);
+            assert_eq!(autos_with(&dest, &gone), 2);
+        }
+    }
+
+    /// Some files couldn't be read: a partial copy doesn't replace the last complete one.
+    #[test]
+    fn cleanup_keeps_the_last_complete_backup_when_newer_ones_miss_files() {
+        let (t, v) = vault();
+        let d = t.path().join("proj");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("b.txt"), "b").unwrap();
+        let pid = linked(&v, "P", &d);
+        let dest = scheduled(&t, &v, 1, false);
+        run_due(&v, true).unwrap();
+        std::fs::remove_file(d.join("b.txt")).unwrap(); // still indexed, can't be copied
+        run_due(&v, true).unwrap();
+        run_due(&v, true).unwrap();
+        let left = auto_backups(&dest);
+        assert_eq!(left.len(), 2);
+        assert!(left[0].complete.contains(&pid) && !left[1].complete.contains(&pid));
+    }
+
+    /// Files over the size limit are left out on purpose: not a problem, and
+    /// no reason to hold on to old backups.
+    #[test]
+    fn files_over_the_size_limit_dont_make_a_backup_incomplete() {
+        let (t, v) = vault();
+        let d = t.path().join("proj");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("big.bin"), vec![1u8; 5000]).unwrap();
+        linked(&v, "P", &d);
+        let dest = scheduled(&t, &v, 1, false);
+        schedule_set(&v, &Json::obj().with("maxFileMb", 0.001)).unwrap();
+        run_due(&v, true).unwrap();
+        let r = run_due(&v, true).unwrap();
+        assert_eq!(r.get("result").unwrap().get("incomplete").unwrap().as_arr().unwrap().len(), 0);
+        assert_eq!(auto_backups(&dest).len(), 1);
+    }
+
+    /// Backups from before the rename are older, though their name sorts last.
+    #[test]
+    fn cleanup_goes_by_age_not_by_name() {
+        let (t, v) = vault();
+        linked(&v, "P", &t.path().join("proj"));
+        let dest = scheduled(&t, &v, 1, false);
+        run_due(&v, true).unwrap();
+        let old = auto_backups(&dest).remove(0);
+        let legacy = dest.join(old.name.replace("Mothball-", "ProjectVault-"));
+        std::fs::rename(&old.path, &legacy).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let r = run_due(&v, true).unwrap();
+        let made = PathBuf::from(r.get("result").unwrap().str_of("path").unwrap());
+        assert!(made.exists(), "the new backup stays");
+        assert!(!legacy.exists(), "the old one goes");
+    }
+}

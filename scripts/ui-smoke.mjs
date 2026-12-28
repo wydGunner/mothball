@@ -1341,6 +1341,17 @@ await step('Scheduled backups', async () => {
   if (!readdirSync(sched).some((f) => f.includes('-auto'))) throw new Error('no scheduled backup written');
   await card.getByText(/Last run .* OK/).waitFor();
   await toastGone();
+  // a project whose folder can't be reached is named, not reported as OK
+  await card.locator('label').filter({ hasText: 'Include project files' }).locator('input').check();
+  await card.getByRole('button', { name: 'Save schedule' }).click();
+  await page.getByText('Backup schedule saved').first().waitFor();
+  renameSync(deskCat, deskCat + ' (unplugged)');
+  try {
+    await card.getByRole('button', { name: 'Run now' }).click();
+    await card.getByText(/couldn’t copy everything: Desk Cat \(project folder not reachable\)/).waitFor({ timeout: 60000 });
+    if (shots) await card.screenshot({ path: join(shots, 'x-schedule-incomplete.png') });
+  } finally { renameSync(deskCat + ' (unplugged)', deskCat); }
+  await toastGone();
 });
 
 await step('Backup drive: first backup, restore a deleted file, find it from Restore', async () => {

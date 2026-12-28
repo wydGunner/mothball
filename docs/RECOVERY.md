@@ -17,6 +17,13 @@ Mothball refuses to open a damaged database and does not modify it.
 4. Or restore from a backup (below).
 5. After recovery: Settings → *Rebuild search index*.
 
+## What scheduled exports keep
+
+With *Keep: newest N*, older scheduled backups are deleted after each run,
+except the newest one that has each project's files (and the newest where all of
+them were copied). So a project on an unplugged drive keeps its last good copy,
+even past N. Settings names any project the last run couldn't fully copy.
+
 ## Restoring a backup
 
 A backup (`Mothball-backup-<time>` folder, or the same thing as a `.zip`)
