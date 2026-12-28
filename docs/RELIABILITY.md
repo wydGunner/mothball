@@ -294,6 +294,7 @@ Each was confirmed with a test that failed on the old code first.
 | The watcher didn't retry | After a scan with unreadable files, it waited for another change on disk | Tries again by itself: 30 seconds, then doubling up to 16 minutes |
 | A new file that was locked at first was later reported as changed | Its first successful read counted as an edit | Not a change; it's indexed and versioned when it can be read |
 | Files added since the last scan weren't in backups | Backups used the list as it was (noted in Phase 1) | Every project is checked for changes first, for the backup drive, scheduled exports and manual exports |
+| Update from download mixed up two files whose names differ only by case (found by the stress test; case-sensitive folders only) | Names were looked up ignoring case | The exact name is tried first |
 | Edits that keep the size and date were invisible | No way to look for them | *Check every file's contents*, in the menu on the project's folder path |
 
 ### Full check

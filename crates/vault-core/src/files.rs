@@ -2916,4 +2916,21 @@ mod detection_tests {
         assert_eq!(row.os("sha256"), Some(crate::util::sha256_bytes(b"hello")));
         assert!(!crate::versions::list(&v, &row.s("id")).unwrap().as_arr().unwrap().is_empty(), "and versioned");
     }
+
+    /// Two files whose names differ only by case (possible on Linux, and in
+    /// folders set case-sensitive on Windows) each get their own new content.
+    #[test]
+    fn an_update_tells_names_apart_by_case() {
+        let (t, v, d, pid) = proj(&[("x/note 45.md", "one"), ("x/Note 45.md", "two")]);
+        if std::fs::read_dir(d.join("x")).unwrap().count() < 2 {
+            return; // this drive doesn't tell them apart
+        }
+        let dl = t.0.join("dl/P/x");
+        std::fs::create_dir_all(&dl).unwrap();
+        std::fs::write(dl.join("note 45.md"), "new one").unwrap();
+        std::fs::write(dl.join("Note 45.md"), "new two").unwrap();
+        crate::update::apply(&v, &pid, &[t.0.join("dl/P")], false).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("x/note 45.md")).unwrap(), "new one");
+        assert_eq!(std::fs::read_to_string(d.join("x/Note 45.md")).unwrap(), "new two");
+    }
 }

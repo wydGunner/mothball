@@ -133,6 +133,9 @@ fn make_plan(v: &Vault, project_id: &str, sources: &[PathBuf]) -> DbResult<Plan>
         if fresh { recorded_sha.to_string() } else { sha256_file(&path).unwrap_or_default() }
     };
     let by_path: HashMap<String, (String, Option<String>)> = rows.iter().map(|r| (r.s("rel_path").to_lowercase(), (r.s("rel_path"), r.os("sha256")))).collect();
+    // the exact name first: a case-sensitive folder can hold "a.md" and "A.md"
+    let exact: HashMap<String, Option<String>> = rows.iter().map(|r| (r.s("rel_path"), r.os("sha256"))).collect();
+    let find = |rel: &str| exact.get(rel).map(|sha| (rel.to_string(), sha.clone())).or_else(|| by_path.get(&rel.to_lowercase()).cloned());
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
     for r in &rows {
         let rel = r.s("rel_path");
@@ -188,11 +191,11 @@ fn make_plan(v: &Vault, project_id: &str, sources: &[PathBuf]) -> DbResult<Plan>
         if rel.is_empty() {
             continue;
         }
-        let mut cur = by_path.get(&rel.to_lowercase()).cloned();
+        let mut cur = find(&rel);
         if cur.is_none() && loose.contains(k) {
             if let Some([only]) = by_name.get(&rel.to_lowercase()).map(|v| v.as_slice()) {
                 rel = only.clone();
-                cur = by_path.get(&rel.to_lowercase()).cloned();
+                cur = find(&rel);
             }
         }
         if let Some((actual, _)) = &cur {
@@ -202,7 +205,8 @@ fn make_plan(v: &Vault, project_id: &str, sources: &[PathBuf]) -> DbResult<Plan>
             ignored += 1;
             continue;
         }
-        if safe_join(&root, &rel).is_err() || !seen.insert(rel.to_lowercase()) {
+        let key = if cur.is_some() { rel.clone() } else { rel.to_lowercase() };
+        if safe_join(&root, &rel).is_err() || !seen.insert(key) {
             continue;
         }
         let new_sha = src.sha().map_err(|e| e.to_string())?;
@@ -217,7 +221,7 @@ fn make_plan(v: &Vault, project_id: &str, sources: &[PathBuf]) -> DbResult<Plan>
     items.sort_by(|a, b| a.0.cmp(&b.0));
     let whole = sources.len() == 1 && (sources[0].is_dir() || sources[0].to_string_lossy().to_lowercase().ends_with(".zip"));
     let not_in_drop = if whole {
-        let mut v: Vec<String> = rows.iter().map(|r| r.s("rel_path")).filter(|r| !seen.contains(&r.to_lowercase())).collect();
+        let mut v: Vec<String> = rows.iter().map(|r| r.s("rel_path")).filter(|r| !seen.contains(r) && !seen.contains(&r.to_lowercase())).collect();
         v.sort();
         v
     } else {
