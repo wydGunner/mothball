@@ -16,7 +16,7 @@
 
 use crate::db::{Db, DbResult};
 use crate::json::Json;
-use crate::util::{atomic_write, now_ms, safe_join, sha256_file, slugify};
+use crate::util::{atomic_write, copy_hashed, now_ms, safe_join, sha256_file, slugify, there, write_verified, CopySide};
 use crate::{p, schema, Vault};
 use std::path::{Path, PathBuf};
 
@@ -135,6 +135,8 @@ pub fn create_opts(v: &Vault, dest: &Path, project_id: Option<&str>, o: Opts) ->
     let mut skipped_files: Vec<Json> = Vec::new();
     let mut copied_files = 0i64;
     let mut copied_bytes = 0i64;
+    // what each project file contained when it was read
+    let mut read_as: std::collections::HashMap<String, String> = Default::default();
     let result = (|| -> DbResult<()> {
         v.db.exec("VACUUM INTO ?", p![tmp.join("vault.db").to_string_lossy().to_string()])?;
         let projects: Vec<(String, String, String)> = v
@@ -165,14 +167,17 @@ pub fn create_opts(v: &Vault, dest: &Path, project_id: Option<&str>, o: Opts) ->
                         if let Some(d) = dst.parent() {
                             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
                         }
-                        match std::fs::copy(&src, &dst) {
-                            Ok(b) => {
+                        match copy_hashed(&src, &dst) {
+                            Ok((b, sha)) => {
                                 n += 1;
+                                read_as.insert(format!("files/{folder}/{rel}"), sha);
                                 copied_bytes += b as i64;
                             }
+                            Err(CopySide::Dst(e)) => return Err(format!("couldn't write to {}: {e}", dest.display())),
                             // gone since the last scan: deleted, not a problem
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound && rootp.is_dir() && !src.exists() => {}
-                            Err(e) => {
+                            Err(CopySide::Src(e)) if e.kind() == std::io::ErrorKind::NotFound && rootp.is_dir() && !src.exists() => {}
+                            Err(CopySide::Src(e)) => {
+                                let _ = std::fs::remove_file(&dst);
                                 let kind = if e.kind() == std::io::ErrorKind::PermissionDenied { "permission" } else if rootp.is_dir() { "io" } else { "unavailable" };
                                 skipped_files.push(Json::obj().with("project", pname.as_str()).with("path", rel.as_str()).with("kind", kind).with("reason", e.to_string()))
                             }
@@ -195,6 +200,9 @@ pub fn create_opts(v: &Vault, dest: &Path, project_id: Option<&str>, o: Opts) ->
         let w = crate::files::walk(&tmp, &crate::files::Ignore::parse(""));
         for (rel, s) in &w.files {
             let h = sha256_file(&safe_join(&tmp, rel)?).map_err(|e| e.to_string())?;
+            if read_as.get(rel).is_some_and(|x| *x != h) {
+                return Err(format!("the copy of {rel} doesn't match the original (failing drive?)"));
+            }
             entries.push(Json::obj().with("path", rel.as_str()).with("size", s.size).with("sha256", h));
         }
         let manifest = Json::obj()
@@ -276,6 +284,13 @@ impl Src {
             }
         }
     }
+    fn sha256(&mut self, rel: &str) -> DbResult<String> {
+        match self {
+            // read in pieces: project files can be bigger than memory
+            Src::Dir(d) => sha256_file(&safe_join(d, rel)?).map_err(|e| format!("{rel}: {e}")),
+            Src::Zip(_) => self.read(rel).map(|d| crate::util::sha256_bytes(&d)),
+        }
+    }
     fn manifest(&mut self) -> DbResult<Json> {
         let m = String::from_utf8(self.read("manifest.json").map_err(|e| format!("manifest.json unreadable: {e}"))?).map_err(|_| "manifest.json is not text".to_string())?;
         let m = Json::parse(&m)?;
@@ -307,8 +322,8 @@ pub fn verify(path: &Path) -> DbResult<Json> {
     let mut checked = 0;
     for f in m.get("files").and_then(|x| x.as_arr()).cloned().unwrap_or_default() {
         let rel = f.str_of("path").unwrap_or_default();
-        match src.read(&rel) {
-            Ok(data) if Some(crate::util::sha256_bytes(&data)) == f.str_of("sha256") => checked += 1,
+        match src.sha256(&rel) {
+            Ok(h) if Some(&h) == f.str_of("sha256").as_ref() => checked += 1,
             Ok(_) => problems.push(Json::from(format!("{rel}: checksum mismatch"))),
             Err(e) => problems.push(Json::from(e)),
         }
@@ -427,55 +442,61 @@ pub fn restore_files(v: &Vault, path: &Path, project_id: &str, overwrite: bool) 
     }
     let tracked = v.db.one("SELECT id FROM projects WHERE id=?", p![project_id])?.is_some();
     let (mut restored, mut kept, mut errors) = (Vec::new(), 0, Vec::new());
+    // look first, write second: how much will this need?
+    let mut todo = Vec::new();
+    let mut need = 0u64;
     for f in m.get("files").and_then(|x| x.as_arr()).cloned().unwrap_or_default() {
         let Some(rel) = f.str_of("path").and_then(|p| p.strip_prefix(&prefix).map(String::from)) else { continue };
         let want = f.str_of("sha256").unwrap_or_default();
-        let res = (|| -> DbResult<bool> {
-            let target = safe_join(&root, &rel)?;
-            if target.exists() {
-                if sha256_file(&target).ok().as_deref() == Some(want.as_str()) {
-                    return Ok(false);
-                }
-                if !overwrite {
-                    kept += 1;
-                    return Ok(false);
-                }
-                // keep what's there now before replacing it
-                if tracked {
-                    if let Some(row) = v.db.one("SELECT * FROM files WHERE project_id=? AND rel_path=?", p![project_id, rel.clone()])? {
-                        let cur = sha256_file(&target).map_err(|e| e.to_string())?;
-                        crate::versions::ensure_stored(v, &row, &target, &cur, "before-restore")?;
-                    }
-                }
+        let looked = safe_join(&root, &rel).and_then(|target| {
+            let exists = there(&target)?;
+            let same = exists && sha256_file(&target).ok().as_deref() == Some(want.as_str());
+            Ok((target, exists, same))
+        });
+        match looked {
+            Ok((_, _, true)) => {}
+            Ok((_, true, _)) if !overwrite => kept += 1,
+            Ok((target, _, _)) => {
+                need += f.get("size").and_then(|x| x.as_i64()).unwrap_or(0).max(0) as u64;
+                todo.push((rel, want, target));
             }
+            Err(e) => errors.push(Json::from(format!("{rel}: {e}"))),
+        }
+    }
+    crate::drive::check_space(&[(root.clone(), need)])?;
+    let mut aside = Vec::new();
+    for (rel, want, target) in todo {
+        let res = (|| -> DbResult<()> {
             let data = src.read(&format!("{prefix}{rel}"))?;
             if crate::util::sha256_bytes(&data) != want {
                 return Err("the copy in the backup is damaged".into());
             }
-            let dir = target.parent().ok_or("bad path")?;
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            let tmp = dir.join(format!(".pv-tmp-{}", &crate::util::new_id()[..8]));
-            std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, &target).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("could not write (open in another program?): {e}")
-            })?;
-            if sha256_file(&target).ok().as_deref() != Some(want.as_str()) {
-                return Err("content differs after writing".into());
+            // keep what's there now before replacing it
+            if there(&target)? {
+                if let Some(p) = crate::versions::keep_before_replace(v, project_id, &rel, &target)? {
+                    aside.push(Json::from(crate::projects::display_path(&p)));
+                }
             }
-            Ok(true)
+            write_verified(&target, &data, &want)
         })();
         match res {
-            Ok(true) => restored.push(Json::from(rel)),
-            Ok(false) => {}
+            Ok(()) => restored.push(Json::from(rel)),
             Err(e) => errors.push(Json::from(format!("{rel}: {e}"))),
         }
     }
     if tracked {
-        crate::files::scan(v, project_id)?;
+        // the files are already back: a scan that fails is worth a line, not an error
+        if let Err(e) = crate::files::scan(v, project_id) {
+            errors.push(Json::from(format!("The files were restored, but the project couldn't be rescanned: {e}")));
+        }
         crate::timeline::add(v, project_id, "backup", "Restored project files from a backup", &format!("{} restored, {} left as they are", restored.len(), kept), None, false)?;
     }
-    Ok(Json::obj().with("restored", Json::Arr(restored)).with("keptDifferent", kept).with("errors", Json::Arr(errors)).with("root", root.to_string_lossy().to_string()))
+    Ok(Json::obj()
+        .with("restored", Json::Arr(restored))
+        .with("keptDifferent", kept)
+        .with("setAside", Json::Arr(aside))
+        .with("errors", Json::Arr(errors))
+        .with("root", root.to_string_lossy().to_string()))
 }
 
 /// Stages the backup's database to replace the current one on the next start.
@@ -513,6 +534,7 @@ pub fn stage_database_restore(v: &Vault, path: &Path) -> DbResult<Json> {
             }
         }
     }
+    set_restore_problem(v, None)?;
     Ok(Json::obj().with("staged", true).with("restartRequired", true))
 }
 
@@ -521,38 +543,89 @@ pub fn cancel_database_restore(v: &Vault) -> DbResult<Json> {
     if p.exists() {
         std::fs::remove_file(&p).map_err(|e| e.to_string())?;
     }
+    set_restore_problem(v, None)?;
     Ok(Json::obj().with("cancelled", true))
 }
 
 pub const PENDING_DB: &str = "restore-pending.db";
 
+/// What happened to a staged database while the vault was opening.
+pub enum Staged {
+    Nothing,
+    Applied,
+    /// it wasn't usable, so nothing was changed; why
+    Refused(String),
+}
+
+/// Remembers (or clears) why the last database restore didn't happen, for Settings.
+pub fn set_restore_problem(v: &Vault, why: Option<&str>) -> DbResult<()> {
+    match why {
+        Some(w) => v.db.exec("INSERT INTO meta(key,value) VALUES ('restore_problem',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", p![w])?,
+        None => v.db.exec("DELETE FROM meta WHERE key='restore_problem'", p![])?,
+    };
+    Ok(())
+}
+pub fn restore_problem(v: &Vault) -> Option<String> {
+    v.db.one("SELECT value FROM meta WHERE key='restore_problem'", p![]).ok().flatten().map(|r| r.s("value"))
+}
+
+/// Opens, passes SQLite's full check, and is a Mothball database.
+pub(crate) fn database_ok(path: &Path) -> DbResult<()> {
+    let db = Db::open_readonly(path)?;
+    match db.one("PRAGMA integrity_check", p![])? {
+        Some(r) if r.vals[0].as_str() == Some("ok") => {}
+        _ => return Err("it failed SQLite's integrity check".into()),
+    }
+    db.one("SELECT count(*) FROM projects", p![])?;
+    Ok(())
+}
+
+fn with_suffix(p: &Path, ext: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_os_string();
+    s.push(ext);
+    PathBuf::from(s)
+}
+
 /// Called while opening the vault: swaps in a staged database, keeping the
-/// current one as backups/before-restore-<time>.db.
-pub fn apply_pending_restore(data_dir: &Path) -> DbResult<Option<PathBuf>> {
+/// current one as backups/before-restore-<time>.db. The staged one is checked
+/// again first: if it was damaged since, the current one stays in use.
+pub fn apply_pending_restore(data_dir: &Path) -> DbResult<Staged> {
     let pending = data_dir.join(PENDING_DB);
     if !pending.exists() {
-        return Ok(None);
+        return Ok(Staged::Nothing);
+    }
+    let checked = database_ok(&pending);
+    for ext in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(with_suffix(&pending, ext));
+    }
+    if let Err(e) = checked {
+        let bad = data_dir.join("backups").join(format!("restore-failed-{}.db", now_ms()));
+        std::fs::rename(&pending, &bad).map_err(|e| format!("Could not set the unusable restored database aside: {e}"))?;
+        return Ok(Staged::Refused(format!("The database prepared for restoring was damaged ({e}), so nothing was changed. Try the restore again, or use another backup.")));
     }
     let cur = data_dir.join("vault.db");
     let kept = data_dir.join("backups").join(format!("before-restore-{}.db", now_ms()));
     if cur.exists() {
-        {
-            let db = Db::open(&cur)?;
-            db.batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        }
+        // folds recent changes into the file being kept; if it can't be opened
+        // (a damaged database may be why there's a restore), keep it as it is
+        let _ = Db::open(&cur).and_then(|db| db.batch("PRAGMA wal_checkpoint(TRUNCATE);"));
         std::fs::rename(&cur, &kept).map_err(|e| format!("Could not set the current database aside: {e}"))?;
-        for ext in ["vault.db-wal", "vault.db-shm"] {
-            let _ = std::fs::remove_file(data_dir.join(ext));
+    }
+    // never leave these for the restored database: they belong to the old one
+    for ext in ["-wal", "-shm"] {
+        let side = with_suffix(&cur, ext);
+        if side.exists() && std::fs::rename(&side, with_suffix(&kept, ext)).is_err() {
+            let _ = std::fs::remove_file(&side);
         }
     }
     if let Err(e) = std::fs::rename(&pending, &cur) {
         // put the original back
-        if kept.exists() {
-            let _ = std::fs::rename(&kept, &cur);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::rename(with_suffix(&kept, ext), with_suffix(&cur, ext));
         }
         return Err(format!("Could not apply the restored database: {e}"));
     }
-    Ok(Some(kept))
+    Ok(Staged::Applied)
 }
 
 // ---------------------------------------------------------------- schedule
@@ -1013,5 +1086,56 @@ mod tests {
         assert!(auto_backups(&dest).iter().all(|x| !x.all_complete));
         assert_eq!(autos_with(&dest, &pid), 1);
         assert_eq!(auto_backups(&dest).len(), 2, "newest 1 + the one still needed");
+    }
+
+    // ------------------------------------------------ Phase 2: checks and restores
+
+    /// Same promise as the backup drive: what's replaced is kept.
+    #[test]
+    fn overwriting_an_unindexed_file_keeps_it() {
+        let (t, v) = vault();
+        let d = t.path().join("proj");
+        let pid = linked(&v, "P", &d);
+        let dest = scheduled(&t, &v, 0, true);
+        run_due(&v, true).unwrap();
+        let bk = auto_backups(&dest).remove(0).path;
+        v.db.exec("DELETE FROM files", p![]).unwrap();
+        std::fs::write(d.join("a.txt"), "unsaved new work").unwrap();
+        restore_files(&v, &bk, &pid, true).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "P");
+        assert_eq!(std::fs::read_to_string(d.join("a (before restore).txt")).unwrap(), "unsaved new work");
+    }
+
+    /// The staged database got damaged before the restart (disk error, power
+    /// cut): Mothball opens with the current one instead of not opening.
+    #[test]
+    fn a_damaged_staged_database_is_not_swapped_in() {
+        let (t, v) = vault();
+        linked(&v, "Keep me", &t.path().join("proj"));
+        let dir = v.data_dir.clone();
+        drop(v);
+        std::fs::write(dir.join(PENDING_DB), b"SQLite format 3\0 garbage").unwrap();
+        let v = Vault::open(&dir).expect("still opens");
+        assert_eq!(v.db.scalar_i64("SELECT count(*) FROM projects WHERE name='Keep me'", p![]).unwrap(), 1);
+        assert!(!dir.join(PENDING_DB).exists(), "not tried again at every start");
+        assert!(restore_problem(&v).is_some(), "and Settings can say so");
+    }
+
+    /// The current database is what's broken: restoring must still work.
+    #[test]
+    fn a_staged_database_replaces_a_damaged_current_one() {
+        let (t, v) = vault();
+        linked(&v, "From backup", &t.path().join("proj"));
+        let dest = scheduled(&t, &v, 0, false);
+        run_due(&v, true).unwrap();
+        let bk = auto_backups(&dest).remove(0).path;
+        stage_database_restore(&v, &bk).unwrap();
+        let dir = v.data_dir.clone();
+        drop(v);
+        std::fs::write(dir.join("vault.db"), vec![0x55u8; 20_000]).unwrap();
+        std::fs::write(dir.join("vault.db-wal"), b"leftover").unwrap();
+        let v = Vault::open(&dir).expect("opens with the restored database");
+        assert_eq!(v.db.scalar_i64("SELECT count(*) FROM projects WHERE name='From backup'", p![]).unwrap(), 1);
+        assert!(std::fs::read_dir(dir.join("backups")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("before-restore-")), "the damaged one is kept");
     }
 }

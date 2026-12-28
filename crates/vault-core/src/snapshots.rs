@@ -185,14 +185,25 @@ pub fn restore(v: &Vault, id: &str) -> DbResult<Json> {
         }
     }
     let undo = create(v, &pid, &format!("Before restoring “{}”", s.s("name")), "Automatic snapshot taken before a restore", 1_000_000.0)?;
+    let undo_id = undo.str_of("id").unwrap_or_default();
     let mut restored = Vec::new();
     let mut errors = Vec::new();
     for r in &entries {
         let rel = r.s("rel_path");
         let res = (|| -> DbResult<bool> {
             let target = safe_join(&root, &rel)?;
-            if target.exists() && sha256_file(&target).ok().as_deref() == Some(r.s("sha256").as_str()) {
-                return Ok(false);
+            if crate::util::there(&target)? {
+                let cur = sha256_file(&target).map_err(|e| format!("the current file can't be read, so it was left alone: {e}"))?;
+                if cur == r.s("sha256") {
+                    return Ok(false);
+                }
+                // the undo snapshot holds it, unless it couldn't be read then
+                // or Mothball doesn't track it
+                if v.db.scalar_i64("SELECT count(*) FROM snapshot_files WHERE snapshot_id=? AND rel_path=? AND sha256=?", p![undo_id.clone(), rel.clone(), cur.clone()])? > 0 {
+                    versions::store_checked(v, &target, &cur)?;
+                } else {
+                    versions::keep_before_replace(v, &pid, &rel, &target)?;
+                }
             }
             let dir = target.parent().ok_or("bad path")?;
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -335,5 +346,24 @@ mod tests {
         restore(&v, &undo).unwrap();
         assert_eq!(fs::read_to_string(d.join("a/one.gsc")).unwrap(), "one v2 broken");
         assert_eq!(list(&v, &pid).unwrap().as_arr().unwrap().len(), 3, "original + one automatic undo snapshot per restore");
+    }
+
+    /// The undo snapshot can't hold a file Mothball has no record of (here an
+    /// ignored one), so it's kept beside the restored file instead.
+    #[test]
+    fn restore_keeps_a_file_the_undo_snapshot_missed() {
+        let (t, v) = crate::testutil::vault();
+        let d = t.0.join("proj");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), "old").unwrap();
+        let pid = cp(&v, NewProject { name: "P".into(), description: "".into(), category: "software".into(), status: "".into(), link_path: Some(d.clone()), module: Json::obj() }).unwrap().str_of("id").unwrap();
+        let s = create(&v, &pid, "one", "", 10.0).unwrap().str_of("id").unwrap();
+        v.db.exec("UPDATE projects SET ignore_globs='a.txt' WHERE id=?", p![pid]).unwrap();
+        std::fs::write(d.join("a.txt"), "unsaved new work").unwrap();
+        restore(&v, &s).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "old");
+        let kept = std::fs::read_to_string(d.join("a (before restore).txt")).ok();
+        let stored = versions::object_path(&v, &crate::util::sha256_bytes(b"unsaved new work")).unwrap().exists();
+        assert!(kept.as_deref() == Some("unsaved new work") || stored, "the replaced content is kept somewhere");
     }
 }

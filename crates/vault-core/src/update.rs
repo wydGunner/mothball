@@ -287,7 +287,7 @@ pub fn apply_noted(v: &Vault, project_id: &str, sources: &[PathBuf], remove_miss
             if sha256_bytes(&bytes) != *new_sha {
                 return Err("the dropped file changed while updating; skipped".into());
             }
-            if target.exists() {
+            if crate::util::there(&target)? {
                 // keep what's being replaced, whatever kind of file it is
                 let cur = sha256_file(&target).map_err(|e| e.to_string())?;
                 if let Some(f) = v.db.one("SELECT * FROM files WHERE project_id=? AND rel_path=?", p![project_id, rel.as_str()]).map_err(|e| e.to_string())? {

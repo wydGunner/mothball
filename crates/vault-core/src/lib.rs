@@ -56,7 +56,7 @@ impl Vault {
         std::fs::create_dir_all(data_dir.join("managed")).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(data_dir.join("backups")).map_err(|e| e.to_string())?;
         // a database restore staged from Settings is applied before opening
-        backup::apply_pending_restore(data_dir)?;
+        let staged = backup::apply_pending_restore(data_dir)?;
         let db_path = data_dir.join("vault.db");
         let existed = db_path.exists();
         let db = Db::open(&db_path)?;
@@ -80,6 +80,11 @@ impl Vault {
         schema::migrate(&db)?;
         let v = Vault { db, data_dir: data_dir.to_path_buf() };
         projects::seed_statuses(&v)?;
+        match staged {
+            backup::Staged::Nothing => {}
+            backup::Staged::Applied => backup::set_restore_problem(&v, None)?,
+            backup::Staged::Refused(why) => backup::set_restore_problem(&v, Some(&why))?,
+        }
         let _ = projects::infer_subtypes(&v);
         let _ = snapshots::expire_due(&v);
         Ok(v)

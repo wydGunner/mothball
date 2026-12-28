@@ -274,6 +274,87 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     }
 }
 
+/// Whether something is at `p`. Unlike `Path::exists`, "couldn't tell" (access
+/// denied, a drive dropping out) is an error, never "nothing there": restores
+/// must not write over a file they merely couldn't look at.
+pub fn there(p: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(false),
+        Err(e) => Err(format!("couldn't check what's there now, so it was left alone: {e}")),
+    }
+}
+
+/// Copies `target` beside itself as "name (before restore).ext" and checks the
+/// copy. For files with no history to keep them in.
+pub fn set_aside(target: &Path, sha: &str) -> Result<PathBuf, String> {
+    let name = target.file_name().map(|s| s.to_string_lossy().to_string()).ok_or("bad path")?;
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name.as_str(), ""),
+    };
+    let to = unique_dest(target.parent().ok_or("bad path")?, &format!("{stem} (before restore){ext}"));
+    let r = std::fs::copy(target, &to).map_err(|e| e.to_string()).and_then(|_| sha256_file(&to).map_err(|e| e.to_string()));
+    if r.as_deref() != Ok(sha) {
+        let _ = std::fs::remove_file(&to);
+        return Err(format!("couldn't keep a copy of the current file, so it was left alone{}", r.err().map(|e| format!(": {e}")).unwrap_or_default()));
+    }
+    Ok(to)
+}
+
+/// Writes `data` to `target`: to a temporary file beside it that is synced and
+/// read back, and only then put in place.
+pub fn write_verified(target: &Path, data: &[u8], sha: &str) -> Result<(), String> {
+    use std::io::Write;
+    let dir = target.parent().ok_or("bad path")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("can't create the folder: {e}"))?;
+    let tmp = dir.join(format!(".pv-tmp-{}", &new_id()[..8]));
+    let r = (|| {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("couldn't write it: {e}"))?;
+        f.write_all(data).and_then(|_| f.sync_all()).map_err(|e| format!("couldn't write it: {e}"))?;
+        drop(f);
+        if sha256_file(&tmp).ok().as_deref() != Some(sha) {
+            return Err("it didn't read back correctly after writing (failing drive?)".to_string());
+        }
+        std::fs::rename(&tmp, target).map_err(|e| format!("couldn't write it (open in another program?): {e}"))
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// What went wrong in [`copy_hashed`]: reading the source, or writing the copy.
+pub enum CopySide {
+    Src(std::io::Error),
+    Dst(std::io::Error),
+}
+
+/// Copies a file and returns its size and the SHA-256 of what was *read*, so a
+/// bad copy can be told from the original.
+pub fn copy_hashed(src: &Path, dst: &Path) -> Result<(u64, String), CopySide> {
+    use std::io::Write;
+    let mut input = std::fs::File::open(src).map_err(CopySide::Src)?;
+    let mut out = std::fs::File::create(dst).map_err(CopySide::Dst)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf).map_err(CopySide::Src)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        out.write_all(&buf[..n]).map_err(CopySide::Dst)?;
+        total += n as u64;
+    }
+    if let Ok(t) = input.metadata().and_then(|m| m.modified()) {
+        let _ = out.set_modified(t);
+    }
+    out.sync_all().map_err(CopySide::Dst)?;
+    Ok((total, h.hex()))
+}
+
 pub fn slugify(s: &str) -> String {
     let mut out = String::new();
     let mut dash = false;

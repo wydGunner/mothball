@@ -383,6 +383,25 @@ fn sys_free_space(_p: &Path) -> Option<u64> {
     None
 }
 
+/// Refuses early when a restore won't fit. `needs`: folder (may not exist yet)
+/// and bytes; folders on the same drive are added up.
+pub(crate) fn check_space(needs: &[(PathBuf, u64)]) -> DbResult<()> {
+    let mut by_disk: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
+    for (p, n) in needs.iter().filter(|x| x.1 > 0) {
+        let Some(at) = p.ancestors().find(|a| a.is_dir()) else { continue };
+        let e = by_disk.entry(disk_id(at).unwrap_or_else(|| at.to_string_lossy().to_string())).or_insert((at.to_path_buf(), 0));
+        e.1 += n;
+    }
+    for (at, need) in by_disk.values() {
+        if let Some(free) = free_space(at) {
+            if free < need + SPACE_MARGIN {
+                return Err(format!("Not enough space on {}: this needs {}, and {} is free. Nothing was changed.", drive_label(at), human(*need + SPACE_MARGIN), human(free)));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Copies `src` to the object `dst`, via a temporary file that is synced,
 /// read back and checked before being renamed into place.
 fn copy_verified(src: &Path, dst: &Path, expect: &str) -> Result<i64, CopyErr> {
@@ -1351,11 +1370,12 @@ pub fn restore_preview(v: &Vault, dest: Option<&Path>, run_id: &str, project_id:
     let m = read_manifest(&dir)?;
     let pj = project_in(&m, project_id)?;
     let root = target_root(v, &pj)?;
-    let (mut recreate, mut differs, mut same) = (0, 0, 0);
+    let (from, store) = (root_of(&dest_of(v, dest)?), versions::storage_root(v));
+    let (mut recreate, mut differs, mut same, mut no_copy) = (0, 0, 0, 0);
     let mut items = Vec::new();
     for (rel, sha, size, _) in manifest_files(&pj) {
         let Ok(t) = safe_join(&root, &rel) else { continue };
-        let state = if !t.exists() {
+        let state = if !crate::util::there(&t).unwrap_or(true) {
             recreate += 1;
             "recreate"
         } else if same_as(v, project_id, &rel, &t, &sha) {
@@ -1365,8 +1385,12 @@ pub fn restore_preview(v: &Vault, dest: Option<&Path>, run_id: &str, project_id:
             differs += 1;
             "differs"
         };
+        let gone = state != "same" && !have_object(&from, &sha, size) && !have_object(&store, &sha, size);
+        if gone {
+            no_copy += 1;
+        }
         if state != "same" && items.len() < 500 {
-            items.push(Json::obj().with("path", rel).with("state", state).with("size", size));
+            items.push(Json::obj().with("path", rel).with("state", state).with("size", size).with("noCopy", gone));
         }
     }
     Ok(Json::obj()
@@ -1375,20 +1399,26 @@ pub fn restore_preview(v: &Vault, dest: Option<&Path>, run_id: &str, project_id:
         .with("recreate", recreate)
         .with("differs", differs)
         .with("same", same)
+        .with("noCopy", no_copy)
         .with("items", Json::Arr(items))
         .with("at", pj.get("at").cloned().unwrap_or(Json::Null)))
 }
 
-/// Writes object `sha` from the backup to `target` (checked), via a temp file.
-fn write_from(root: &Path, sha: &str, target: &Path) -> Result<i64, String> {
+/// Writes object `sha` to `target` (checked), via a temp file. If the backup's
+/// copy is missing or damaged, the same content from this PC's own history
+/// (`local`) will do.
+fn write_from(root: &Path, local: &Path, sha: &str, target: &Path) -> Result<i64, String> {
     let dir = target.parent().ok_or("bad path")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("can't create the folder: {e}"))?;
     let tmp = dir.join(format!(".pv-tmp-{}", &new_id()[..8]));
     let src = obj_path(root, sha);
-    if !src.is_file() {
-        return Err("its copy is missing from the backup drive".into());
+    let mut got = if src.is_file() { copy_verified(&src, &tmp, sha) } else { Err(CopyErr::Src(std::io::ErrorKind::NotFound.into())) };
+    if matches!(got, Err(CopyErr::Changed | CopyErr::Src(_))) {
+        if let Ok(n) = copy_verified(&obj_path(local, sha), &tmp, sha) {
+            got = Ok(n);
+        }
     }
-    match copy_verified(&src, &tmp, sha) {
+    match got {
         Ok(n) => {
             std::fs::rename(&tmp, target).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
@@ -1397,6 +1427,7 @@ fn write_from(root: &Path, sha: &str, target: &Path) -> Result<i64, String> {
             Ok(n)
         }
         Err(CopyErr::Changed) => Err("its copy on the backup drive is damaged".into()),
+        Err(CopyErr::Src(e)) if e.kind() == std::io::ErrorKind::NotFound => Err("its copy is missing from the backup drive".into()),
         Err(CopyErr::Src(e)) => Err(format!("couldn't read it from the backup drive: {e}")),
         Err(CopyErr::Dst(e)) => Err(format!("couldn't write it: {e}")),
     }
@@ -1404,55 +1435,68 @@ fn write_from(root: &Path, sha: &str, target: &Path) -> Result<i64, String> {
 
 /// Restores one project's files from a backup. Missing files are recreated;
 /// different ones are replaced only with `overwrite`, after keeping the
-/// current content as a version. Nothing is deleted.
+/// current content (as a version, or beside it if Mothball has no record of
+/// the file). Nothing is deleted.
 pub fn restore_project(w: With, dest: Option<&Path>, run_id: &str, project_id: &str, overwrite: bool, progress: Progress) -> DbResult<Json> {
     let dest = with(w, |v| dest_of(v, dest))?;
     let dir = run_dir(&dest, run_id)?;
     let root = root_of(&dest);
     let m = read_manifest(&dir)?;
     let pj = project_in(&m, project_id)?;
-    let (target, tracked) = with(w, |v| Ok((target_root(v, &pj)?, v.db.one("SELECT id FROM projects WHERE id=?", p![project_id])?.is_some())))?;
-    std::fs::create_dir_all(&target).map_err(|e| format!("The project folder {} can't be created: {e}", projects::display_path(&target)))?;
+    let (target, tracked, store) = with(w, |v| Ok((target_root(v, &pj)?, v.db.one("SELECT id FROM projects WHERE id=?", p![project_id])?.is_some(), versions::storage_root(v))))?;
     let files = manifest_files(&pj);
     let (mut restored, mut kept, mut errors) = (0i64, 0i64, Vec::new());
-    for (i, (rel, sha, _, _)) in files.iter().enumerate() {
+
+    // look first, write second: what changes, and does it fit?
+    let mut todo = Vec::new();
+    let mut need = 0u64;
+    for (i, (rel, sha, size, _)) in files.iter().enumerate() {
         if i % 32 == 0 {
-            progress("Restoring files", i as i64, files.len() as i64, 0);
+            progress("Comparing files", i as i64, files.len() as i64, 0);
         }
-        let res = (|| -> Result<bool, String> {
-            let t = safe_join(&target, rel)?;
-            if t.exists() {
-                let same = with(w, |v| Ok(same_as(v, project_id, rel, &t, sha))).unwrap_or(false);
-                if same {
-                    return Ok(false);
-                }
-                if !overwrite {
-                    kept += 1;
-                    return Ok(false);
-                }
-                if tracked {
-                    with(w, |v| {
-                        if let Some(row) = v.db.one("SELECT * FROM files WHERE project_id=? AND rel_path=?", p![project_id, rel.as_str()])? {
-                            let cur = hash_file(&t).map_err(|e| e.to_string())?;
-                            versions::ensure_stored(v, &row, &t, &cur, "before-restore")?;
-                        }
-                        Ok(())
-                    })?;
+        let looked = safe_join(&target, rel).and_then(|t| {
+            let exists = crate::util::there(&t)?;
+            let same = exists && with(w, |v| Ok(same_as(v, project_id, rel, &t, sha))).unwrap_or(false);
+            Ok((t, exists, same))
+        });
+        match looked {
+            Ok((_, _, true)) => {}
+            Ok((_, true, _)) if !overwrite => kept += 1,
+            Ok((t, _, _)) => {
+                need += (*size).max(0) as u64;
+                todo.push((rel, sha, t));
+            }
+            Err(e) => errors.push(Json::from(format!("{rel}: {e}"))),
+        }
+    }
+    check_space(&[(target.clone(), need)])?;
+    std::fs::create_dir_all(&target).map_err(|e| format!("The project folder {} can't be created: {e}", projects::display_path(&target)))?;
+
+    let mut aside = Vec::new();
+    for (i, (rel, sha, t)) in todo.iter().enumerate() {
+        if i % 32 == 0 {
+            progress("Restoring files", i as i64, todo.len() as i64, 0);
+        }
+        let res = (|| -> Result<(), String> {
+            if crate::util::there(t)? {
+                if let Some(p) = with(w, |v| versions::keep_before_replace(v, project_id, rel, t))? {
+                    aside.push(Json::from(projects::display_path(&p)));
                 }
             }
-            write_from(&root, sha, &t)?;
-            Ok(true)
+            write_from(&root, &store, sha, t).map(|_| ())
         })();
         match res {
-            Ok(true) => restored += 1,
-            Ok(false) => {}
+            Ok(()) => restored += 1,
             Err(e) => errors.push(Json::from(format!("{rel}: {e}"))),
         }
     }
     let at = pj.get("at").and_then(|x| x.as_i64()).unwrap_or(0);
     if tracked {
+        // the files are already back: a scan that fails is worth a line, not an error
+        if let Err(e) = with(w, |v| crate::files::scan(v, project_id).map(|_| ())) {
+            errors.push(Json::from(format!("The files were restored, but the project couldn't be rescanned: {e}")));
+        }
         with(w, |v| {
-            crate::files::scan(v, project_id)?;
             crate::timeline::add(
                 v,
                 project_id,
@@ -1461,8 +1505,7 @@ pub fn restore_project(w: With, dest: Option<&Path>, run_id: &str, project_id: &
                 &format!("Backup from {}: {restored} restored, {kept} left as they are", iso_utc(at)),
                 None,
                 false,
-            )?;
-            Ok(())
+            )
         })?;
     }
     Ok(Json::obj()
@@ -1471,6 +1514,8 @@ pub fn restore_project(w: With, dest: Option<&Path>, run_id: &str, project_id: &
         .with("project", pj.str_of("name").unwrap_or_default())
         .with("restored", restored)
         .with("keptDifferent", kept)
+        .with("setAside", Json::Arr(aside))
+        .with("errorCount", errors.len())
         .with("errors", Json::Arr(errors))
         .with("root", projects::display_path(&target)))
 }
@@ -1493,41 +1538,10 @@ pub fn restore_all(w: With, dest: Option<&Path>, run_id: &str, progress: Progres
     if m.get("schemaVersion").and_then(|x| x.as_i64()).unwrap_or(0) > schema::latest_version() {
         return Err("This backup was made by a newer version of Mothball. Update the app first.".into());
     }
-    match Db::open_readonly(&dir.join("vault.db")).and_then(|db| db.one("PRAGMA integrity_check", p![])) {
-        Ok(Some(r)) if r.vals[0].as_str() == Some("ok") => {}
-        _ => return Err("The database in this backup failed its check, so nothing was changed.".into()),
+    if crate::backup::database_ok(&dir.join("vault.db")).is_err() {
+        return Err("The database in this backup failed its check, so nothing was changed.".into());
     }
     let (data_dir, store, managed) = with(w, |v| Ok((v.data_dir.clone(), versions::storage_root(v), crate::storage::root(v))))?;
-    std::fs::create_dir_all(store.join("objects")).map_err(|e| e.to_string())?;
-
-    // file history
-    let objs = std::fs::read_to_string(dir.join("objects.txt")).map_err(|e| format!("This backup can't be read: {e}"))?;
-    let list: Vec<&str> = objs.lines().filter_map(|l| l.split(' ').next()).filter(|s| valid_sha(s)).collect();
-    let mut errors: Vec<Json> = Vec::new();
-    let mut bytes = 0;
-    for (i, sha) in list.iter().enumerate() {
-        if i % 64 == 0 {
-            progress("Restoring file history", i as i64, list.len() as i64, bytes);
-        }
-        let to = obj_path(&store, sha);
-        if to.exists() {
-            continue;
-        }
-        match copy_verified(&obj_path(&root, sha), &to, sha) {
-            Ok(n) => bytes += n,
-            Err(CopyErr::Dst(e)) => return Err(format!("Couldn't write to {}: {e}", projects::display_path(&store))),
-            Err(_) => {
-                if errors.len() < 50 {
-                    errors.push(Json::from(format!("history item {}: missing or damaged on the backup drive", &sha[..12])));
-                }
-            }
-        }
-    }
-    for sub in ["history", "snapshots"] {
-        mirror_dir(&root.join("store").join(sub), &store.join(sub), &store).map_err(|e| e.to_string())?;
-    }
-    mirror_dir(&root.join("pictures"), &data_dir.join("pictures"), &data_dir).map_err(|e| e.to_string())?;
-
     // where things go on this PC
     let old_data = PathBuf::from(m.str_of("dataDir").unwrap_or_default());
     let old_managed = PathBuf::from(m.str_of("managedRoot").unwrap_or_default());
@@ -1545,10 +1559,70 @@ pub fn restore_all(w: With, dest: Option<&Path>, run_id: &str, progress: Progres
         root.to_string()
     };
 
+    // file history
+    let objs = std::fs::read_to_string(dir.join("objects.txt")).map_err(|e| format!("This backup can't be read: {e}"))?;
+    let list: Vec<&str> = objs.lines().filter_map(|l| l.split(' ').next()).filter(|s| valid_sha(s)).collect();
+
+    // does it all fit?
+    let mut needs = vec![(data_dir.clone(), std::fs::metadata(dir.join("vault.db")).map(|m| m.len()).unwrap_or(0))];
+    for sha in &list {
+        if !obj_path(&store, sha).exists() {
+            needs.push((store.clone(), std::fs::metadata(obj_path(&root, sha)).map(|m| m.len()).unwrap_or(0)));
+        }
+    }
+    for pj in m.get("projects").and_then(|x| x.as_arr()).cloned().unwrap_or_default() {
+        let to = PathBuf::from(place(&pj.str_of("root").unwrap_or_default()));
+        let n: u64 = manifest_files(&pj).iter().filter(|f| safe_join(&to, &f.0).map(|t| !t.exists()).unwrap_or(false)).map(|f| f.2.max(0) as u64).sum();
+        needs.push((to, n));
+    }
+    check_space(&needs)?;
+    std::fs::create_dir_all(store.join("objects")).map_err(|e| e.to_string())?;
+
+    // every failure is counted; the first ones are listed
+    let mut errors: Vec<Json> = Vec::new();
+    let mut error_count = 0i64;
+    let mut fail = |errors: &mut Vec<Json>, e: String| {
+        error_count += 1;
+        if errors.len() < ISSUES_SHOWN {
+            errors.push(Json::from(e));
+        }
+    };
+    let mut bytes = 0;
+    for (i, sha) in list.iter().enumerate() {
+        if i % 64 == 0 {
+            progress("Restoring file history", i as i64, list.len() as i64, bytes);
+        }
+        let to = obj_path(&store, sha);
+        if to.exists() {
+            if hash_file(&to).ok().as_deref() == Some(*sha) {
+                continue;
+            }
+            // this PC's copy is damaged: replace it, but only with a good one
+            if hash_file(&obj_path(&root, sha)).ok().as_deref() != Some(*sha) {
+                fail(&mut errors, format!("history item {}: damaged here and on the backup drive", &sha[..12]));
+                continue;
+            }
+            let _ = std::fs::remove_file(&to);
+        }
+        match copy_verified(&obj_path(&root, sha), &to, sha) {
+            Ok(n) => bytes += n,
+            Err(CopyErr::Dst(e)) => return Err(format!("Couldn't write to {}: {e}", projects::display_path(&store))),
+            Err(_) => fail(&mut errors, format!("history item {}: missing or damaged on the backup drive", &sha[..12])),
+        }
+    }
+    for sub in ["history", "snapshots"] {
+        for (rel, why) in mirror_dir(&root.join("store").join(sub), &store.join(sub), &store).map_err(|e| e.to_string())?.2 {
+            fail(&mut errors, format!("{sub} details {rel}: {why}"));
+        }
+    }
+    for (rel, why) in mirror_dir(&root.join("pictures"), &data_dir.join("pictures"), &data_dir).map_err(|e| e.to_string())?.2 {
+        fail(&mut errors, format!("picture {rel}: {why}"));
+    }
+
     // project files: only missing ones
     let pjs = m.get("projects").and_then(|x| x.as_arr()).cloned().unwrap_or_default();
     let total: i64 = pjs.iter().map(|p| manifest_files(p).len() as i64).sum();
-    let (mut done, mut restored) = (0i64, 0i64);
+    let (mut done, mut restored, mut kept) = (0i64, 0i64, 0i64);
     let mut moved: Vec<(String, String)> = Vec::new();
     for pj in &pjs {
         let name = pj.str_of("name").unwrap_or_default();
@@ -1560,7 +1634,7 @@ pub fn restore_all(w: With, dest: Option<&Path>, run_id: &str, progress: Progres
         let target = PathBuf::from(&new_root);
         let files = manifest_files(pj);
         if let Err(e) = std::fs::create_dir_all(&target) {
-            errors.push(Json::from(format!("{name}: the folder {} can't be created ({e}). Restore this project later from Settings", projects::display_path(&target))));
+            fail(&mut errors, format!("{name}: the folder {} can't be created ({e}). Restore this project later from Settings", projects::display_path(&target)));
             done += files.len() as i64;
             continue;
         }
@@ -1569,20 +1643,27 @@ pub fn restore_all(w: With, dest: Option<&Path>, run_id: &str, progress: Progres
             if done % 32 == 0 {
                 progress("Restoring project files", done, total, bytes);
             }
-            let Ok(t) = safe_join(&target, &rel) else { continue };
-            if t.exists() {
-                continue;
-            }
-            match write_from(&root, &sha, &t) {
+            let looked = safe_join(&target, &rel).and_then(|t| crate::util::there(&t).map(|x| (t, x)));
+            let t = match looked {
+                Ok((t, false)) => t,
+                Ok((t, true)) => {
+                    let id = pj.str_of("id").unwrap_or_default();
+                    if !with(w, |v| Ok(same_as(v, &id, &rel, &t, &sha))).unwrap_or(true) {
+                        kept += 1;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    fail(&mut errors, format!("{name}/{rel}: {e}"));
+                    continue;
+                }
+            };
+            match write_from(&root, &store, &sha, &t) {
                 Ok(n) => {
                     restored += 1;
                     bytes += n;
                 }
-                Err(e) => {
-                    if errors.len() < 50 {
-                        errors.push(Json::from(format!("{name}/{rel}: {e}")));
-                    }
-                }
+                Err(e) => fail(&mut errors, format!("{name}/{rel}: {e}")),
             }
         }
     }
@@ -1610,7 +1691,8 @@ pub fn restore_all(w: With, dest: Option<&Path>, run_id: &str, progress: Progres
             set("backup_drive", s.to_string())?;
         }
         db.batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        Ok(())
+        drop(db);
+        crate::backup::database_ok(&staging)
     })();
     if let Err(e) = adjust {
         let _ = std::fs::remove_file(&staging);
@@ -1620,52 +1702,101 @@ pub fn restore_all(w: With, dest: Option<&Path>, run_id: &str, progress: Progres
         let _ = std::fs::remove_file(format!("{}{ext}", staging.display()));
     }
     std::fs::rename(&staging, &pending).map_err(|e| e.to_string())?;
+    with(w, |v| crate::backup::set_restore_problem(v, None))?;
     Ok(Json::obj()
-        .with("ok", errors.is_empty())
+        .with("ok", error_count == 0)
         .with("kind", "restoreAll")
         .with("restoredFiles", restored)
+        .with("keptDifferent", kept)
+        .with("errorCount", error_count)
         .with("historyItems", list.len())
         .with("errors", Json::Arr(errors))
         .with("restartRequired", true))
 }
 
 /// Re-reads every file the newest backup of this vault refers to and checks
-/// its content. Slow (reads the whole backup) — run on request.
+/// its content. Slow (reads the whole backup): run on request.
+///
+/// A damaged copy is replaced from this PC when it still has the same content
+/// (the project file, or the version store). Otherwise it's moved to `damaged/`
+/// on the drive: most of a damaged file is often still usable, and it may be
+/// the only copy. A copy that can't be *read* is left where it is, because that
+/// can be the drive or cable rather than the file.
 pub fn verify(w: With, progress: Progress) -> DbResult<Json> {
-    let (dest, me) = with(w, |v| Ok((PathBuf::from(settings(v)?.str_of("dest").unwrap_or_default()), vault_id(v)?)))?;
+    let (dest, me, store) = with(w, |v| Ok((PathBuf::from(settings(v)?.str_of("dest").unwrap_or_default()), vault_id(v)?, versions::storage_root(v))))?;
     if !dest.is_dir() {
         return Err("The backup drive isn't connected".into());
     }
     let root = root_of(&dest);
     let run = list_runs_in(&root).into_iter().find(|r| r.summary.str_of("vaultId").as_deref() == Some(me.as_str())).ok_or("There's no backup on this drive yet")?;
     let m = read_manifest(&run.dir)?;
-    let mut want: BTreeMap<String, ()> = BTreeMap::new();
+    // content -> the files that have it: (label, where it is on this PC)
+    let mut want: BTreeMap<String, Vec<(String, Option<PathBuf>)>> = BTreeMap::new();
     for pj in m.get("projects").and_then(|x| x.as_arr()).cloned().unwrap_or_default() {
-        for (_, sha, _, _) in manifest_files(&pj) {
-            want.insert(sha, ());
+        let name = pj.str_of("name").unwrap_or_default();
+        let here = with(w, |v| target_root(v, &pj)).ok();
+        for (rel, sha, _, _) in manifest_files(&pj) {
+            let at = here.as_ref().and_then(|h| safe_join(h, &rel).ok());
+            want.entry(sha).or_default().push((format!("{name}/{rel}"), at));
         }
     }
-    for l in std::fs::read_to_string(run.dir.join("objects.txt")).unwrap_or_default().lines() {
-        if let Some(s) = l.split(' ').next().filter(|s| valid_sha(s)) {
-            want.insert(s.to_string(), ());
-        }
+    let history = std::fs::read_to_string(run.dir.join("objects.txt")).map_err(|e| format!("The backup's list of saved versions can't be read: {e}"))?;
+    for s in history.lines().filter_map(|l| l.split(' ').next()).filter(|s| valid_sha(s)) {
+        want.entry(s.to_string()).or_default();
     }
-    let mut bad = Vec::new();
+    let aside = root.join("damaged");
+    let (mut damaged, mut repaired, mut missing, mut unreadable) = (0i64, 0i64, 0i64, 0i64);
+    let mut items: Vec<Json> = Vec::new();
     let mut bytes = 0i64;
-    for (i, sha) in want.keys().enumerate() {
+    for (i, (sha, files)) in want.iter().enumerate() {
         if i % 32 == 0 {
             progress("Checking every file on the drive", i as i64, want.len() as i64, bytes);
         }
         let p = obj_path(&root, sha);
         bytes += std::fs::metadata(&p).map(|m| m.len() as i64).unwrap_or(0);
-        if hash_file(&p).ok().as_deref() != Some(sha.as_str()) {
-            // remove it so the next backup copies it again
-            let _ = std::fs::remove_file(&p);
-            bad.push(sha.clone());
+        let what = match hash_file(&p) {
+            Ok(h) if h == *sha => {
+                let _ = std::fs::remove_file(aside.join(sha)); // a good copy is back
+                continue;
+            }
+            Ok(_) => "damaged",
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && root.is_dir() => "missing",
+            Err(_) if !root.is_dir() => return Err("The backup drive was disconnected during the check. Nothing was changed; run it again when it's connected.".into()),
+            Err(_) => "unreadable",
+        };
+        let mut fixed = false;
+        if what != "unreadable" {
+            if what == "damaged" && std::fs::create_dir_all(&aside).and_then(|_| std::fs::rename(&p, aside.join(sha))).is_err() {
+                // can't move it out of the way: leave it, and say it's damaged
+            } else {
+                let mut from: Vec<PathBuf> = files.iter().filter_map(|f| f.1.clone()).collect();
+                from.push(obj_path(&store, sha));
+                fixed = from.iter().any(|f| f.is_file() && copy_verified(f, &p, sha).is_ok());
+            }
+        }
+        if fixed {
+            repaired += 1;
+            let _ = std::fs::remove_file(aside.join(sha));
+            continue;
+        }
+        match what {
+            "damaged" => damaged += 1,
+            "missing" => missing += 1,
+            _ => unreadable += 1,
+        }
+        if files.is_empty() && items.len() < ISSUES_SHOWN {
+            items.push(Json::obj().with("file", format!("a saved version ({})", &sha[..12])).with("problem", what));
+        }
+        for (label, _) in files {
+            if items.len() < ISSUES_SHOWN {
+                items.push(Json::obj().with("file", label.as_str()).with("problem", what));
+            }
         }
     }
-    let db_ok = matches!(Db::open_readonly(&run.dir.join("vault.db")).and_then(|db| db.one("PRAGMA integrity_check", p![])), Ok(Some(r)) if r.vals[0].as_str() == Some("ok"));
-    let ok = bad.is_empty() && db_ok;
+    let _ = std::fs::remove_dir(&aside); // only if it's empty
+    let db_ok = crate::backup::database_ok(&run.dir.join("vault.db")).is_ok();
+    let bad = damaged + missing + unreadable;
+    let ok = bad == 0 && db_ok;
     if ok {
         // protected from pruning as the newest checked backup (see `retained`)
         let mut sm = run.summary.clone();
@@ -1678,13 +1809,17 @@ pub fn verify(w: With, progress: Progress) -> DbResult<Json> {
         .with("at", now_ms())
         .with("checked", want.len())
         .with("bytes", bytes)
-        .with("damaged", bad.len())
+        .with("damaged", damaged)
+        .with("missing", missing)
+        .with("unreadable", unreadable)
+        .with("repaired", repaired)
+        .with("items", Json::Arr(items))
         .with("databaseOk", db_ok);
     with(w, |v| {
         let mut st = state(v);
         st.set("lastVerify", r.clone());
-        if !bad.is_empty() {
-            // damaged copies were removed; make sure the next run replaces them
+        if !ok {
+            // make sure the next run comes soon and replaces what it can
             st.remove("lastOk");
         }
         meta_put(v, "backup_drive_state", &st)
@@ -2340,5 +2475,152 @@ mod tests {
         assert_eq!(row_of(&drive, &pid, "main.gsc").unwrap().1, sm.get("createdAt").and_then(|x| x.as_i64()));
         let pv = restore_preview(&v, None, &run.id, &pid).unwrap();
         assert!(pv.get("differs").and_then(|x| x.as_i64()).is_some());
+    }
+
+    // ------------------------------------------------ Phase 2: checks and restores
+
+    fn only_run(drive: &Path) -> String {
+        list_runs_in(&root_of(drive)).remove(0).id
+    }
+
+    /// A drive that hiccups while being checked isn't damage: the copy stays.
+    #[test]
+    fn check_never_removes_a_copy_it_only_failed_to_read() {
+        let (_t, v, d, _pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        let sha = crate::util::sha256_file(&d.join("maps/big.bin")).unwrap();
+        let obj = obj_path(&root_of(&drive), &sha);
+        fault::set(&obj, "read", std::io::ErrorKind::Other);
+        let r = verify(&w, &quiet);
+        fault::clear();
+        assert!(!r.map(|r| ok(&r)).unwrap_or(false), "not reported as fine");
+        assert!(obj.exists(), "the copy is still on the drive");
+        assert!(ok(&verify(&w, &quiet).unwrap()), "and good once it can be read");
+    }
+
+    /// Really damaged, and this PC no longer has the file: nothing is thrown
+    /// away, and the result names the file.
+    #[test]
+    fn check_sets_damaged_copies_aside_and_names_the_files() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        let sha = crate::util::sha256_file(&d.join("maps/big.bin")).unwrap();
+        let root = root_of(&drive);
+        let mut bytes = fs::read(d.join("maps/big.bin")).unwrap();
+        bytes[1000] ^= 1;
+        fs::write(obj_path(&root, &sha), &bytes).unwrap();
+        fs::remove_file(d.join("maps/big.bin")).unwrap();
+        let _ = fs::remove_file(versions::object_path(&v, &sha).unwrap());
+        let r = verify(&w, &quiet).unwrap();
+        assert!(!ok(&r));
+        assert_eq!(fs::read(root.join("damaged").join(&sha)).unwrap(), bytes, "kept, 299,999 good bytes and all");
+        assert!(r.to_string().contains("maps/big.bin"), "{}", r.pretty());
+        // it can't be restored from here, and says so before starting
+        let pv = restore_preview(&v, None, &only_run(&drive), &pid).unwrap();
+        assert_eq!(pv.get("noCopy").and_then(|x| x.as_i64()), Some(1));
+    }
+
+    /// Damaged on the drive, still fine on this PC: repaired on the spot.
+    #[test]
+    fn check_repairs_damaged_copies_from_this_pc() {
+        let (_t, v, d, _pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        let sha = crate::util::sha256_file(&d.join("maps/big.bin")).unwrap();
+        let obj = obj_path(&root_of(&drive), &sha);
+        fs::write(&obj, vec![0u8; 300_000]).unwrap();
+        let r = verify(&w, &quiet).unwrap();
+        assert!(ok(&r), "{}", r.pretty());
+        assert_eq!(r.get("repaired").and_then(|x| x.as_i64()), Some(1));
+        assert_eq!(hash_file(&obj).unwrap(), sha);
+        assert!(!root_of(&drive).join("damaged").join(&sha).exists(), "no longer needed");
+    }
+
+    /// Replacing a file Mothball has no record of must still keep it.
+    #[test]
+    fn overwriting_an_unindexed_file_keeps_it_beside_the_restored_one() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        v.db.exec("DELETE FROM files WHERE rel_path='main.gsc'", p![]).unwrap();
+        fs::write(d.join("main.gsc"), "unsaved new work").unwrap();
+        let r = restore_project(&w, None, &only_run(&drive), &pid, true, &quiet).unwrap();
+        assert!(ok(&r), "{}", r.pretty());
+        assert!(fs::read_to_string(d.join("main.gsc")).unwrap().contains("a();"));
+        assert_eq!(fs::read_to_string(d.join("main (before restore).gsc")).unwrap(), "unsaved new work");
+    }
+
+    /// History already lists this content, but its stored copy is damaged:
+    /// store it again before the only good copy is replaced.
+    #[test]
+    fn overwriting_repairs_a_damaged_stored_copy_first() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        let run = only_run(&drive);
+        bump(&d.join("main.gsc"), "newer work\n");
+        crate::files::scan(&v, &pid).unwrap();
+        let sha = crate::util::sha256_bytes(b"newer work\n");
+        let kept = versions::object_path(&v, &sha).unwrap();
+        fs::write(&kept, "damaged!!!\n").unwrap();
+        restore_project(&w, None, &run, &pid, true, &quiet).unwrap();
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "newer work\n");
+    }
+
+    #[test]
+    fn restore_checks_free_space_first() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        let run = only_run(&drive);
+        fs::remove_dir_all(d.join("maps")).unwrap();
+        TEST_FREE.with(|f| f.set(Some(1000)));
+        let r = restore_project(&w, None, &run, &pid, false, &quiet);
+        let all = restore_all(&w, None, &run, &quiet);
+        TEST_FREE.with(|f| f.set(None));
+        assert!(r.unwrap_err().contains("Not enough space"));
+        assert!(all.unwrap_err().contains("Not enough space"));
+        assert!(!d.join("maps").exists(), "nothing was written");
+        assert!(!v.data_dir.join(crate::backup::PENDING_DB).exists());
+        assert!(ok(&restore_project(&w, None, &run, &pid, false, &quiet).unwrap()));
+    }
+
+    /// The drive's copy is damaged but this PC's history has the same content.
+    #[test]
+    fn restore_falls_back_to_this_pcs_history() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        let sha = crate::util::sha256_file(&d.join("main.gsc")).unwrap();
+        assert!(versions::object_path(&v, &sha).unwrap().exists());
+        fs::write(obj_path(&root_of(&drive), &sha), "xxxx").unwrap();
+        fs::remove_file(d.join("main.gsc")).unwrap();
+        let r = restore_project(&w, None, &only_run(&drive), &pid, false, &quiet).unwrap();
+        assert!(ok(&r), "{}", r.pretty());
+        assert_eq!(crate::util::sha256_file(&d.join("main.gsc")).unwrap(), sha);
+    }
+
+    /// Many failures: all are counted, not just the first 50.
+    #[test]
+    fn restore_everything_counts_every_failure() {
+        let (_t, v, d, pid, drive) = setup();
+        for i in 0..70 {
+            fs::write(d.join(format!("f{i}.bin")), format!("content {i}")).unwrap();
+        }
+        crate::files::scan(&v, &pid).unwrap();
+        let w = sync(&v);
+        backup(&w, &quiet).unwrap();
+        for i in 0..70 {
+            let c = format!("content {i}");
+            let sha = crate::util::sha256_bytes(c.as_bytes());
+            let _ = fs::remove_file(obj_path(&root_of(&drive), &sha));
+            let _ = fs::remove_file(versions::object_path(&v, &sha).unwrap());
+            fs::remove_file(d.join(format!("f{i}.bin"))).unwrap();
+        }
+        let r = restore_all(&w, None, &only_run(&drive), &quiet).unwrap();
+        assert!(!ok(&r));
+        assert!(r.get("errorCount").and_then(|x| x.as_i64()).unwrap_or(0) >= 70, "{}", r.pretty());
     }
 }

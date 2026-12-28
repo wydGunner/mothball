@@ -8,7 +8,7 @@ only what is confirmed, and records what was tested and what is still open.
 | # | Phase | State |
 |---|-------|-------|
 | 1 | Backup reliability and retention | **Done**, released in 0.16.0 |
-| 2 | Backup verification and restore safety | Not started |
+| 2 | Backup verification and restore safety | **Done**, not released yet |
 | 3 | File change detection and deep scanning | Not started |
 | 4 | Performance and scalability | Not started |
 | 5 | Bambu Lab printer matching | Not started |
@@ -226,3 +226,50 @@ project in the "Scheduled backups" UI step.
 
 Dependencies are now locked (npm and Cargo), and CI compiles the desktop app on
 Windows on every push.
+
+---
+
+## Phase 2: Backup verification and restore safety
+
+Scope: checking the backup drive, restoring from it and from exported copies
+(`drive.rs`, `backup.rs`), restoring snapshots and versions, and swapping in a
+restored database at startup.
+
+### Issues found
+
+Each was confirmed with a test that failed on the old code first.
+
+| Issue | Before | Now |
+|---|---|---|
+| Check every file deleted copies it couldn't read | Any read error counted as damage and the copy was deleted from the drive, even if it was the only one | Unreadable copies are left alone and reported. If the drive goes away, the check stops and changes nothing |
+| Damaged copies were deleted | Deleted, with only a count shown | Repaired from this PC when it has the same content; otherwise moved to `Mothball Backup/damaged/`, and the files are named |
+| Replacing a file Mothball has no record of | Overwritten with no copy kept (backup drive, exported copies, snapshots) | Kept beside the restored file as `name (before restore).ext`, and listed |
+| Keeping the current content trusted the version store | If that content was already stored, the stored copy wasn't checked, so a damaged one could be all that was left | The stored copy is read back first and stored again if it's bad. This covers restores, edits, deletes, updates and undo |
+| "Couldn't look" was treated as "nothing there" | A file that couldn't be looked at could be written over | It's an error for that file, and the file is left alone |
+| No free-space check before restoring | Stopped partway when the disk filled up | Checked first, per disk, with nothing changed if it won't fit |
+| A damaged staged database was swapped in | Mothball then refused to open | Checked again at startup; if it's bad, the current database stays, the bad one goes to `backups/restore-failed-<time>.db`, and Settings says why |
+| A damaged current database blocked its own restore | The swap failed at startup | The damaged one is set aside as it is and the restored one is used |
+| Restore everything hid failures | Listed at most 50, with no total, and skipped some silently | All are counted, and files left alone because they differ are reported |
+| Exported copies were checked against themselves | The checksum came from the copy, so a bad write looked fine | The checksum of what was read is compared with the copy |
+
+Also: a restore whose copy on the drive is missing or damaged uses the same
+content from this PC's history if it's there; the preview says how many files
+have no copy; a full disk stops an exported copy instead of being listed as
+skipped files; checking a backup folder no longer reads whole files into memory.
+
+### Formats
+
+Additive only. New: the `damaged/` folder on the backup drive, `damaged`,
+`missing`, `unreadable`, `repaired` and `items` in the last check's result, and
+`meta.restore_problem`. No schema change.
+
+### Remaining concerns
+
+* **Not tried on Windows by hand:** a real drive unplugged during a check or a
+  restore, and replacing a file that's open in another program.
+* **Check every file covers the newest backup only.** Files that exist only in
+  older backups aren't read.
+* **Nothing reminds you to run it.** An occasional automatic check is worth
+  considering.
+* **Large .zip exports** are still read one whole file at a time.
+* **The free-space check** doesn't count the space for keeping replaced files.

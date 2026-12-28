@@ -8,7 +8,7 @@ import { getSaveMode, setSaveMode, getLargeThreshold, setLargeThreshold, type Sa
 import { bytes, CATEGORY_LABELS, cx, dateTime, hiddenTypes, setHiddenTypes } from '../format';
 import type { Nav } from '../main';
 import { THEMES, applyTheme, getTheme, themeFromColor } from '../theme';
-import { BackupDriveCard, DriveRestoreCard } from './BackupDrive';
+import { BackupDriveCard, DriveRestoreCard, SetAside } from './BackupDrive';
 
 /** How many projects stay open as tabs (1 = one at a time, as before tabs). */
 function TabSettings() {
@@ -281,7 +281,7 @@ function RestoreCard({ nav }: { nav: Nav }) {
   const [info, setInfo] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [restoring, setRestoring] = useState<any>(null);
-  const pending = useLoad(() => call<{ pending: boolean }>('backup.pendingRestore'), []);
+  const pending = useLoad(() => call<{ pending: boolean; problem?: string }>('backup.pendingRestore'), []);
   const act = useAction();
   const confirm = useConfirm();
   const toast = useToast();
@@ -309,6 +309,7 @@ function RestoreCard({ nav }: { nav: Nav }) {
     <div className="card pad" style={{ marginBottom: 16 }}>
       <h2>From an exported copy</h2>
       {pending.data?.pending && <div className="alert warn" style={{ marginBottom: 10 }}><LuTriangleAlert /><div className="grow">A database restore is waiting and will be applied the next time Mothball starts.</div><button className="btn sm" onClick={async () => { await act(() => call('backup.cancelDatabaseRestore')); pending.reload(); }}>Cancel it</button></div>}
+      {pending.data?.problem && !pending.data.pending && <div className="alert bad" style={{ marginBottom: 10 }}><LuTriangleAlert /><div className="grow">{pending.data.problem}</div><button className="btn sm" onClick={async () => { await act(() => call('backup.cancelDatabaseRestore')); pending.reload(); }}>Dismiss</button></div>}
       <p className="muted small" style={{ marginTop: 0 }}>Choose a backup folder or .zip. It's verified (every checksum plus a database integrity check) before anything is offered.</p>
       <div className="row"><input className="input mono" value={path} onChange={(e) => setPath(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && path && open(path)} placeholder="E:\Backups\Mothball\Mothball-backup-…" />
         <button className="btn" title="Choose a backup folder" onClick={async () => { const p = await pickFolder('Backup folder'); if (p) open(p); }}><LuFolderOpen /> Folder…</button>
@@ -348,6 +349,7 @@ function RestoreFilesDialog({ path, p, onClose, onDone }: { path: string; p: any
   if (res) return (
     <Modal title="Files restored" onClose={onDone} footer={<button className="btn primary" onClick={onDone}>Done</button>}>
       <p>{res.restored.length} file(s) restored into <span className="mono">{res.root}</span> and verified.{res.keptDifferent ? ` ${res.keptDifferent} file(s) that differ were left as they are.` : ''}</p>
+      <SetAside list={res.setAside} />
       {res.errors.length > 0 && <div className="alert bad"><div><b>{res.errors.length} could not be restored:</b><ul className="small">{res.errors.map((e: string) => <li key={e}>{e}</li>)}</ul></div></div>}
     </Modal>
   );
@@ -362,7 +364,7 @@ function RestoreFilesDialog({ path, p, onClose, onDone }: { path: string; p: any
           <li><b>{pv.data.unchanged}</b> already match</li>
           <li>Files that aren't in the backup are never touched or deleted</li>
         </ul>
-        {pv.data.differs > 0 && <label className="row"><input type="checkbox" checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)} /> Also replace the {pv.data.differs} file(s) that differ (their current content is kept in each file's history first)</label>}
+        {pv.data.differs > 0 && <label className="row"><input type="checkbox" checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)} /> Also replace the {pv.data.differs} file(s) that differ (their current content is kept first)</label>}
         {pv.data.items.length > 0 && <details><summary className="small">Show files</summary><ul className="small mono">{pv.data.items.slice(0, 300).map((x: any) => <li key={x.path}>{x.action === 'recreate' ? 'recreate' : 'differs'} · {x.path}</li>)}</ul></details>}
       </>}
     </Modal>

@@ -360,7 +360,7 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "backup.restoreFiles" => backup::restore_files(v, &PathBuf::from(s(a, "path")?), &s(a, "projectId")?, a.get("overwrite").and_then(|x| x.as_bool()).unwrap_or(false)),
         "backup.restoreDatabase" => backup::stage_database_restore(v, &PathBuf::from(s(a, "path")?)),
         "backup.cancelDatabaseRestore" => backup::cancel_database_restore(v),
-        "backup.pendingRestore" => Ok(Json::obj().with("pending", v.data_dir.join(backup::PENDING_DB).exists())),
+        "backup.pendingRestore" => Ok(Json::obj().with("pending", v.data_dir.join(backup::PENDING_DB).exists()).with("problem", backup::restore_problem(v))),
         "backup.schedule" => backup::schedule_get(v),
         "backup.setSchedule" => backup::schedule_set(v, a.get("schedule").unwrap_or(&Json::obj())),
         "backup.runDue" => backup::run_due(v, a.get("force").and_then(|x| x.as_bool()).unwrap_or(false)),

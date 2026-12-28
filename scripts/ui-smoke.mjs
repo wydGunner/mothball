@@ -15,6 +15,7 @@ import { createRequire } from 'node:module';
 import { deflateSync } from 'node:zlib';
 import { createServer } from 'node:net';
 import { createSocket } from 'node:dgram';
+import { createHash } from 'node:crypto';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (k) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : undefined; };
@@ -1412,6 +1413,32 @@ await step('Backup drive: first backup, restore a deleted file, find it from Res
   } finally { renameSync(deskCat + '-unplugged', deskCat); }
   await card.getByRole('button', { name: 'Back up now' }).click();
   await card.locator('.badge').filter({ hasText: /^Completed$/ }).waitFor({ timeout: 60000 });
+
+  // a copy on the drive goes bad: named and set aside while this PC can't
+  // replace it, repaired as soon as it can
+  const sha = createHash('sha256').update(before).digest('hex');
+  const rel = join('objects', sha.slice(0, 2), sha.slice(2));
+  const onDrive = join(drive, 'Mothball Backup', rel);
+  rmSync(join((await api('storage.get')).data.root, rel), { force: true });
+  writeFileSync(onDrive, 'x'.repeat(before.length));
+  renameSync(target, target + '.away');
+  try {
+    await card.getByRole('button', { name: 'Check every file' }).click();
+    await card.getByText(/1 damaged/).waitFor({ timeout: 60000 });
+    await card.getByRole('button', { name: 'Show what the last check found' }).click();
+    await card.locator('.drive-issue').filter({ hasText: 'OMEN v2/configs/weapons.json' }).getByText('Damaged on the drive').waitFor();
+    if (!existsSync(join(drive, 'Mothball Backup', 'damaged', sha))) throw new Error('the damaged copy was not kept');
+    if (shots) await card.screenshot({ path: join(shots, 'x-backup-drive-damaged.png') });
+  } finally { renameSync(target + '.away', target); }
+  // repaired by this check, or by the backup Mothball starts itself after a bad
+  // one (which may be running now, so the button may need another go)
+  for (let i = 0; ; i++) {
+    await card.getByRole('button', { name: 'Check every file' }).click();
+    if (await card.getByText(/all \d+ files OK/).waitFor({ timeout: 6000 }).then(() => true, () => false)) break;
+    if (i === 8) throw new Error('the drive never checked out again');
+  }
+  if (existsSync(onDrive) && readFileSync(onDrive, 'utf8') !== before) throw new Error('the copy on the drive was not repaired');
+  await toastGone();
 });
 
 await step('Tabs "+": open another project in a tab; header folds; path menu', async () => {

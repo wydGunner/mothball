@@ -100,9 +100,19 @@ pub(crate) fn object_path(v: &Vault, sha: &str) -> DbResult<PathBuf> {
 
 /// Copies `src` into the object store; verifies the content hash.
 pub(crate) fn store(v: &Vault, src: &Path, expected_sha: &str) -> DbResult<()> {
+    store_inner(v, src, expected_sha, false)
+}
+
+/// Like [`store`], for content about to be replaced: a copy that's already
+/// stored is read back first, and stored again if it's damaged.
+pub(crate) fn store_checked(v: &Vault, src: &Path, expected_sha: &str) -> DbResult<()> {
+    store_inner(v, src, expected_sha, true)
+}
+
+fn store_inner(v: &Vault, src: &Path, expected_sha: &str, check: bool) -> DbResult<()> {
     check_storage(v)?;
     let dest = object_path(v, expected_sha)?;
-    if dest.exists() {
+    if dest.exists() && (!check || sha256_file(&dest).ok().as_deref() == Some(expected_sha)) {
         return Ok(());
     }
     let dir = dest.parent().unwrap();
@@ -115,6 +125,10 @@ pub(crate) fn store(v: &Vault, src: &Path, expected_sha: &str) -> DbResult<()> {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("{} changed while being saved; will retry on next scan", src.display()));
         }
+    }
+    if check {
+        // on disk for real before the original is replaced
+        let _ = std::fs::OpenOptions::new().write(true).open(&tmp).and_then(|f| f.sync_all());
     }
     std::fs::rename(&tmp, &dest).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -255,13 +269,25 @@ pub fn capture(v: &Vault, project_id: &str) -> DbResult<(usize, Vec<String>)> {
 /// (used before the built-in editor overwrites a file).
 pub(crate) fn ensure_stored(v: &Vault, file: &Row, path: &Path, sha: &str, reason: &str) -> DbResult<()> {
     let exists = v.db.scalar_i64("SELECT count(*) FROM file_versions WHERE file_id=? AND sha256=?", p![file.s("id"), sha])?;
+    store_checked(v, path, sha)?;
     if exists > 0 {
         return Ok(());
     }
-    store(v, path, sha)?;
     let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
     insert_version(v, file, sha, size, reason, "", "", "")?;
     Ok(())
+}
+
+/// Keeps what's at `target` before a restore replaces it: as a version in the
+/// file's history or, if Mothball has no record of the file, as a copy beside
+/// it (returned). An error means it couldn't be kept: don't replace it.
+pub(crate) fn keep_before_replace(v: &Vault, project_id: &str, rel: &str, target: &Path) -> DbResult<Option<PathBuf>> {
+    let cur = sha256_file(target).map_err(|e| format!("the current file can't be read, so it was left alone: {e}"))?;
+    if let Some(row) = v.db.one("SELECT * FROM files WHERE project_id=? AND rel_path=?", p![project_id, rel])? {
+        ensure_stored(v, &row, target, &cur, "before-restore")?;
+        return Ok(None);
+    }
+    crate::util::set_aside(target, &cur).map(Some)
 }
 
 pub fn save_manual(v: &Vault, file_id: &str, note: &str) -> DbResult<Json> {
@@ -415,13 +441,13 @@ fn restore_inner(v: &Vault, version_id: &str, keep_current: bool, quiet: bool) -
         return Err("The stored version is damaged or missing (checksum mismatch). Nothing was changed.".into());
     }
     let target = safe_join(&root, &f.s("rel_path"))?;
-    if target.exists() {
+    if crate::util::there(&target)? {
         let cur = sha256_file(&target).map_err(|e| format!("Cannot read current file: {e}"))?;
         if cur == ver.s("sha256") {
             return Ok(Json::obj().with("ok", true).with("unchanged", true));
         }
         if keep_current {
-            store(v, &target, &cur)?;
+            store_checked(v, &target, &cur)?;
             let size = std::fs::metadata(&target).map(|m| m.len() as i64).unwrap_or(0);
             let what = if ver.s("name").is_empty() { crate::util::iso_utc(ver.i("created_at")) } else { ver.s("name") };
             insert_version(v, &f, &cur, size, "before-restore", &format!("Automatically kept before restoring {what}"), "", "")?;

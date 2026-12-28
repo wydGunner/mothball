@@ -95,6 +95,34 @@ function Issues({ last }: { last: any }) {
   );
 }
 
+const VERIFY: Record<string, string> = { damaged: 'Damaged on the drive', missing: 'Missing from the drive', unreadable: "Couldn't be read" };
+
+/** What "Check every file" found, file by file. */
+function CheckIssues({ v }: { v: any }) {
+  const [open, setOpen] = useState(false);
+  const list: any[] = v.items || [];
+  const bad = (v.damaged || 0) + (v.missing || 0) + (v.unreadable || 0);
+  if (v.ok || !list.length) return null;
+  return (
+    <div className="small" style={{ margin: '0 0 10px' }}>
+      <button className="linklike small" onClick={() => setOpen((o) => !o)}>{open ? <LuChevronDown /> : <LuChevronRight />} Show what the last check found</button>
+      {open && <div className="drive-issues">
+        {list.map((i, k) => <div key={k} className="drive-issue two"><span className="mono" title={i.file}>{i.file}</span><span className="bad-text">{VERIFY[i.problem] || i.problem}</span></div>)}
+        {bad > list.length && <div className="dim">and {bad - list.length} more</div>}
+        <div className="dim" style={{ marginTop: 6 }}>
+          {v.unreadable > 0 && 'If files couldn’t be read, check the cable, try another USB port, and check again. '}
+          {v.damaged > 0 && 'Damaged copies were moved to the “damaged” folder inside Mothball Backup, not deleted. '}
+          {v.damaged + v.missing > 0 && 'This PC no longer has the same content, so they couldn’t be repaired. If this keeps happening, the drive may be failing: back up to a different one.'}
+        </div>
+      </div>}
+    </div>
+  );
+}
+const checkText = (v: any): string => {
+  const parts = [v.damaged && `${v.damaged} damaged`, v.missing && `${v.missing} missing`, v.unreadable && `${v.unreadable} couldn’t be read`, v.databaseOk === false && 'the backup’s database is damaged'].filter(Boolean);
+  return parts.join(', ') + (v.repaired ? `; ${v.repaired} repaired from this PC` : '');
+};
+
 const EVERY: [number, string][] = [[1, 'Every hour'], [6, 'Every 6 hours'], [24, 'Every day'], [72, 'Every 3 days'], [168, 'Every week']];
 
 /** Warnings about a chosen folder: on the same drive as what it protects. */
@@ -181,9 +209,10 @@ export function BackupDriveCard({ nav }: { nav: Nav }) {
           {last?.ok && last.keptExtra?.length > 0 && <><span>Kept longer</span><span title="Kept beyond the Keep setting so there's always a good one to go back to; removed once a newer one replaces it">{last.keptExtra.map((k: any) => `${dateTime(k.createdAt)} (${k.reason})`).join(', ')}</span></>}
           {s.available && s.nextRun && <><span>Next</span><span>{s.nextRun <= Date.now() ? 'Soon' : dateTime(s.nextRun)}</span></>}
           {s.interrupted && s.state !== 'interrupted' && <><span>Interrupted</span><span className="dim">A backup was cut short {ago(s.interrupted)}; a newer one replaced it</span></>}
-          {s.lastVerify && <><span>Last full check</span><span>{ago(s.lastVerify.at)}: {s.lastVerify.ok ? `all ${s.lastVerify.checked.toLocaleString()} files OK` : <span style={{ color: 'var(--bad)' }}>{s.lastVerify.damaged} damaged file(s) removed; the next backup copies them again</span>}</span></>}
+          {s.lastVerify && <><span>Last full check</span><span>{ago(s.lastVerify.at)}: {s.lastVerify.ok ? `all ${s.lastVerify.checked.toLocaleString()} files OK${s.lastVerify.repaired ? ` (${s.lastVerify.repaired} repaired from this PC)` : ''}` : <span style={{ color: 'var(--bad)' }}>{checkText(s.lastVerify)}</span>}</span></>}
         </div>}
         {!running && last?.ok && <Issues last={last} />}
+        {!running && s.lastVerify && <CheckIssues v={s.lastVerify} />}
         <div className="row">
           <button className="btn primary" disabled={!!running || !s.available} onClick={() => run('drive.runNow')}>Back up now</button>
           <button className="btn" disabled={!!running || !s.available} title="Read back every file in the newest backup and check it. Slow on big backups" onClick={() => run('drive.verify')}>Check every file</button>
@@ -244,6 +273,12 @@ function RunList({ nav, dest }: { nav: Nav; dest?: string }) {
   );
 }
 
+/** Files a restore replaced that Mothball had no history for: kept beside the new ones. */
+export function SetAside({ list }: { list?: string[] }) {
+  if (!list?.length) return null;
+  return <div className="alert info small"><div>{list.length} file(s) Mothball had no record of were kept next to the restored ones, marked “(before restore)”:<ul className="small mono">{list.slice(0, 20).map((p) => <li key={p}>{p}</li>)}</ul></div></div>;
+}
+
 function RestoreDialog({ nav, run, dest, onClose }: { nav: Nav; run: any; dest?: string; onClose: () => void }) {
   const here = new Set(nav.projects.map((p) => p.id));
   const [pid, setPid] = useState<string>(() => (run.projects.find((p: any) => here.has(p.id)) || run.projects[0])?.id || '');
@@ -261,7 +296,7 @@ function RestoreDialog({ nav, run, dest, onClose }: { nav: Nav; run: any; dest?:
     const r = await waitForJob(since);
     setBusy(null);
     setRes(r);
-    if (r.ok) nav.refreshProjects();
+    if (!r.error) nav.refreshProjects();
   };
   const all = async () => {
     if (!(await confirm({ title: 'Restore everything from this backup?', confirm: 'Restore everything', danger: true,
@@ -270,13 +305,14 @@ function RestoreDialog({ nav, run, dest, onClose }: { nav: Nav; run: any; dest?:
     start('drive.restoreAll', {}, 'Restoring everything');
   };
   if (res) return (
-    <Modal title={res.ok ? 'Restored' : 'Restored, with problems'} onClose={onClose} footer={<>
-      {res.kind === 'restoreAll' && isTauri && <button className="btn primary" onClick={async () => { const { relaunch } = await import('@tauri-apps/plugin-process'); await relaunch(); }}>Restart now</button>}
-      <button className={res.kind === 'restoreAll' && isTauri ? 'btn' : 'btn primary'} onClick={onClose}>Done</button></>}>
+    <Modal title={res.ok ? 'Restored' : res.error ? 'Not restored' : 'Restored, with problems'} onClose={onClose} footer={<>
+      {res.kind === 'restoreAll' && !res.error && isTauri && <button className="btn primary" onClick={async () => { const { relaunch } = await import('@tauri-apps/plugin-process'); await relaunch(); }}>Restart now</button>}
+      <button className={res.kind === 'restoreAll' && !res.error && isTauri ? 'btn' : 'btn primary'} onClick={onClose}>Done</button></>}>
       {res.error ? <div className="alert bad">{res.error}</div>
-        : res.kind === 'restoreAll' ? <p>{res.restoredFiles.toLocaleString()} project file(s) and the file history were restored. <b>Restart Mothball</b> to switch to the restored projects, notes and settings.</p>
+        : res.kind === 'restoreAll' ? <p>{res.restoredFiles.toLocaleString()} project file(s) and the file history were restored.{res.keptDifferent ? ` ${res.keptDifferent} file(s) here differ from the backup and were left as they are.` : ''} <b>Restart Mothball</b> to switch to the restored projects, notes and settings.</p>
         : <p>{res.restored} file(s) restored into <span className="mono">{res.root}</span> and checked.{res.keptDifferent ? ` ${res.keptDifferent} file(s) that differ were left as they are.` : ''}</p>}
-      {res.errors?.length > 0 && <div className="alert bad"><div><b>{res.errors.length} problem(s):</b><ul className="small">{res.errors.slice(0, 20).map((e: string) => <li key={e}>{e}</li>)}</ul></div></div>}
+      <SetAside list={res.setAside} />
+      {res.errors?.length > 0 && <div className="alert bad"><div><b>{(res.errorCount || res.errors.length).toLocaleString()} problem(s):</b><ul className="small">{res.errors.slice(0, 20).map((e: string) => <li key={e}>{e}</li>)}</ul>{(res.errorCount || res.errors.length) > 20 && <div className="small">and {((res.errorCount || res.errors.length) - 20).toLocaleString()} more</div>}</div></div>}
     </Modal>
   );
   return (
@@ -296,8 +332,9 @@ function RestoreDialog({ nav, run, dest, onClose }: { nav: Nav; run: any; dest?:
           <li><b>{pv.data.same}</b> already match</li>
           <li>Files that aren't in the backup are never touched or deleted</li>
         </ul>
-        {pv.data.differs > 0 && <label className="row"><input type="checkbox" checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)} /> Also replace the {pv.data.differs} file(s) that differ (their current content is kept in each file's history first)</label>}
-        {pv.data.items.length > 0 && <details><summary className="small">Show files</summary><ul className="small mono">{pv.data.items.slice(0, 300).map((x: any) => <li key={x.path}>{x.state} · {x.path}</li>)}</ul></details>}
+        {pv.data.differs > 0 && <label className="row"><input type="checkbox" checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)} /> Also replace the {pv.data.differs} file(s) that differ (their current content is kept first)</label>}
+        {pv.data.noCopy > 0 && <div className="alert warn small"><LuTriangleAlert /><div>{pv.data.noCopy} of these can’t be restored from this backup: the copy on the drive is missing. An older backup may still have it. Marked “no copy” below.</div></div>}
+        {pv.data.items.length > 0 && <details><summary className="small">Show files</summary><ul className="small mono">{pv.data.items.slice(0, 300).map((x: any) => <li key={x.path}>{x.noCopy ? 'no copy' : x.state} · {x.path}</li>)}</ul></details>}
       </>}
     </Modal>
   );

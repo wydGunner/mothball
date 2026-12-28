@@ -102,3 +102,23 @@ backups beyond your *Keep* setting (never the newest complete or newest
 checked one), and if that isn't enough it stops and says how much is needed.
 Free space on the drive, lower *Keep*, or use a bigger drive. Don't delete
 files inside `Mothball Backup` by hand.
+
+## "Check every file" found problems
+
+* **Damaged on the drive:** the copy didn't match its checksum and this PC no
+  longer has the same content. It was moved to `Mothball Backup/damaged/`,
+  named by its checksum, not deleted. An older backup may have an earlier
+  version of the file. If this happens more than once, replace the drive.
+* **Missing from the drive:** the copy is gone. The next backup makes it again
+  if the file is still on this PC.
+* **Couldn't be read:** nothing was changed. Try another cable or USB port and
+  check again.
+
+## After a restore
+
+* A file named `something (before restore).ext` is what was there before.
+  Mothball had no history for that file, so it kept a copy beside the restored
+  one. Delete it when you don't need it.
+* **"The database prepared for restoring was damaged":** nothing was changed.
+  Try the restore again, or use another backup. The damaged file is in the data
+  folder's `backups` folder as `restore-failed-<time>.db`.
