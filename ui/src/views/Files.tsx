@@ -413,7 +413,7 @@ function FileDetailPanel({ fileId, ctx, onChanged, onEdit, highlightVersion }: {
         <KindIcon kind={f.kind} />
         <div className="grow" style={{ minWidth: 0 }}>
           <h2 style={{ wordBreak: 'break-all' }}>{f.name}</h2>
-          <div className="small dim mono" style={{ wordBreak: 'break-all' }}>{f.path.includes('/') ? f.path : 'in the project root'}</div>
+          {f.path.includes('/') ? <div className="small dim mono" style={{ wordBreak: 'break-all' }}>{f.path}</div> : <div className="small dim">In the project root</div>}
         </div>
         <SaveState state={save.state} />
         {canEdit(f) && <button className="btn primary sm" onClick={onEdit} title="Edit this file in Mothball"><LuCode /> Edit file</button>}

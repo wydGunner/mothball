@@ -339,7 +339,7 @@ input[type=checkbox] { accent-color: var(--accent); }
 .pane.side { background: var(--bg0); }
 .navitem.active { background: var(--bg3); color: var(--fg0); box-shadow: inset 2px 0 0 var(--accent); }
 .tabs button.on { border-bottom-color: var(--accent); }
-.picon { background: var(--bg3) !important; border: 1px solid var(--line2); color: var(--accent) !important; }
+.picon { display: grid; place-items: center; flex: none; background: var(--bg3) !important; border: 1px solid var(--line2); color: var(--accent) !important; }
 .pill .dot.on { background: var(--accent); } .pill .dot.off { background: var(--fg3); } .pill .dot.half { background: color-mix(in srgb, var(--accent) 50%, var(--bg4)); }
 .tnode svg.folder { color: var(--accent2); }
 .input:focus { border-color: var(--accent-line); box-shadow: 0 0 0 2px var(--accent-bg); }
@@ -747,6 +747,8 @@ input[type=checkbox] { accent-color: var(--accent); }
 
 /* dashboard top bar + drawers */
 .dash-bar { position: sticky; top: 0; z-index: 5; background: var(--bg0); margin: -20px -24px 14px; padding: 16px 24px 12px; border-bottom: 1px solid var(--line); }
+/* give way before the toolbar wraps to a second row */
+.dash-bar .searchinput { flex: 1 1 180px; max-width: 360px; }
 .dash-title { font-size: 22px; margin: 0 8px 0 0; display: inline-flex; align-items: baseline; gap: 8px; white-space: nowrap; }
 .dash-count { font-family: var(--sans, inherit); font-size: 13px; font-weight: 400; color: var(--fg2); }
 .dash-bar .seg.right + .dash-pop { margin-left: 4px; }

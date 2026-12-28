@@ -17,18 +17,18 @@ jobs:
         with: { node-version: 22 }
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - name: Core unit tests
-        run: cargo test --manifest-path crates/vault-core/Cargo.toml
+        run: cargo test --locked --manifest-path crates/vault-core/Cargo.toml
       - name: Printer TLS tests
-        run: cargo test --manifest-path crates/bambu-tls/Cargo.toml
+        run: cargo test --locked --manifest-path crates/bambu-tls/Cargo.toml
       - name: Save/restore stress test
         run: |
-          cargo build --release --manifest-path crates/vault-core/Cargo.toml --bin vault-stress
+          cargo build --locked --release --manifest-path crates/vault-core/Cargo.toml --bin vault-stress
           crates/vault-core/target/release/vault-stress --rounds 1500 --seed 1
           crates/vault-core/target/release/vault-stress --rounds 1500 --seed 2
           crates/vault-core/target/release/vault-stress --crash 15 --seed 3
       - name: Build dev server
-        run: cargo build --manifest-path crates/vault-core/Cargo.toml --bin vault-devserver
-      - run: npm install
+        run: cargo build --locked --manifest-path crates/vault-core/Cargo.toml --bin vault-devserver
+      - run: npm ci
       - name: Type-check UI
         run: npm run typecheck
       - name: Build UI
@@ -50,8 +50,22 @@ jobs:
       - name: Save/restore stress test on Windows
         shell: pwsh
         run: |
-          cargo build --release --manifest-path crates/vault-stress/Cargo.toml
+          cargo build --locked --release --manifest-path crates/vault-stress/Cargo.toml
           $exe = "crates/vault-stress/target/release/vault-stress.exe"
           & $exe --rounds 600 --seed 1; if ($LASTEXITCODE) { exit 1 }
           & $exe --rounds 600 --seed 2 --long-paths; if ($LASTEXITCODE) { exit 1 }
           & $exe --crash 10 --seed 3; if ($LASTEXITCODE) { exit 1 }
+
+  # The desktop shell itself: compiles on Windows with the locked dependencies.
+  windows-shell:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: src-tauri }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+      - run: npm run build:ui
+      - run: cargo check --locked --manifest-path src-tauri/Cargo.toml
