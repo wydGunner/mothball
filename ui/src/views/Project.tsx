@@ -76,18 +76,19 @@ export function ProjectView({ nav, id, tab: initialTab, focus: initialFocus, act
     try { setProject(await call<Project>('projects.get', { id })); setError(null); } catch (e: any) { setError(e.message); }
   }, [id]);
 
-  const scan = useCallback(async (quiet = false) => {
+  const scan = useCallback(async (quiet = false, deep = false) => {
     if (scanningRef.current) return;
     scanningRef.current = true;
     setScanning(true);
     try {
-      const r = await call<ScanReport>('files.scan', { projectId: id });
+      const r = await call<ScanReport>('files.scan', { projectId: id, deep });
       const changes = r.added + r.modified + r.moved + r.missing + r.restored;
       if (!quiet || changes > 0 || r.needsReview > 0) {
         const parts = [r.added && `${r.added} added`, r.modified && `${r.modified} modified`, r.moved && `${r.moved} moved/renamed`, r.missing && `${r.missing} missing`, r.restored && `${r.restored} restored`, r.needsReview && `${r.needsReview} need review`].filter(Boolean);
-        toast(changes || r.needsReview ? `Changes detected: ${parts.join(', ')}` : `Up to date (${r.total} ${r.total === 1 ? 'file' : 'files'})`, changes ? 'info' : 'success');
+        toast(changes || r.needsReview ? `Changes detected: ${parts.join(', ')}` : deep ? `Read all ${r.hashed} files: nothing unexpected` : `Up to date (${r.total} ${r.total === 1 ? 'file' : 'files'})`, changes ? 'info' : 'success');
       }
-      if (r.errorCount > 0) toast(`${r.errorCount} item(s) could not be read:\n${r.errors.slice(0, 3).join('\n')}`, 'error');
+      if (r.silent) toast(`${r.silent} file(s) changed while keeping the same size and date. Some tools do that. If you don't recognize the change, the drive may be failing: compare with an earlier version in the file's History.`, 'error');
+      if (r.errorCount > 0) toast(`${r.errorCount} item(s) could not be read${r.unseen ? `, so ${r.unseen} file(s) there were left as they were` : ''}:\n${r.errors.slice(0, 3).join('\n')}`, 'error');
       setScanTick((t) => t + 1);
       await reload();
       nav.refreshProjects();
@@ -170,7 +171,7 @@ export function ProjectView({ nav, id, tab: initialTab, focus: initialFocus, act
           <div className="row"><h1 style={{ fontSize: compact ? 15 : 20 }}>{project.name}</h1>{project.status !== 'Active' && <StatusPill status={project.status} />}
             <button className={cx('star', project.favorite && 'on')} title="Favorite" onClick={async () => { await act(() => call('projects.update', { id, patch: { favorite: !project.favorite } })); reload(); nav.refreshProjects(); }}><LuStar fill={project.favorite ? 'currentColor' : 'none'} /></button>
           </div>
-          {!compact && <PathMenu path={project.rootPath} linked={project.mode === 'linked'} />}
+          {!compact && <PathMenu path={project.rootPath} linked={project.mode === 'linked'} onCheck={project.rootAvailable ? () => { toast('Reading every file. This can take a while for big projects.', 'info'); return scan(false, true); } : undefined} />}
         </div>
         <span className="small dim">{project.lastScanAt ? `Checked ${ago(project.lastScanAt)}` : ''}</span>
         <TimerChip projectId={project.id} tick={timerTick} />

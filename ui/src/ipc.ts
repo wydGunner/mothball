@@ -117,4 +117,4 @@ export interface Task {
   dueAt?: number; milestoneId?: string; checklist: { text: string; done: boolean }[]; reproSteps: string; expected: string;
   actual: string; resolution: string; createdAt: number; updatedAt: number; completedAt?: number; tags: string[]; links?: LinkRef[];
 }
-export interface ScanReport { versioned: number; total: number; added: number; modified: number; moved: number; missing: number; restored: number; needsReview: number; errors: string[]; errorCount: number }
+export interface ScanReport { versioned: number; hashed: number; total: number; added: number; modified: number; moved: number; missing: number; restored: number; needsReview: number; errors: string[]; errorCount: number; unseen?: number; silent?: number }

@@ -9,7 +9,7 @@ only what is confirmed, and records what was tested and what is still open.
 |---|-------|-------|
 | 1 | Backup reliability and retention | **Done**, released in 0.16.0 |
 | 2 | Backup verification and restore safety | **Done**, released in 0.16.1 |
-| 3 | File change detection and deep scanning | Not started |
+| 3 | File change detection and deep scanning | **Done**, not released yet |
 | 4 | Performance and scalability | Not started |
 | 5 | Bambu Lab printer matching | Not started |
 | 6 | Code maintainability and refactoring | Not started |
@@ -273,3 +273,44 @@ Additive only. New: the `damaged/` folder on the backup drive, `damaged`,
   considering.
 * **Large .zip exports** are still read one whole file at a time.
 * **The free-space check** doesn't count the space for keeping replaced files.
+
+---
+
+## Phase 3: File change detection and deep scanning
+
+Scope: scanning a project (`files.rs`), the background watcher (`watch.rs`),
+and what a backup takes as the list of files.
+
+### Issues found
+
+Each was confirmed with a test that failed on the old code first.
+
+| Issue | Before | Now |
+|---|---|---|
+| A change to a file that was in use could be lost for good | The new size and date were recorded beside the old content, so later scans saw nothing to do | Nothing is recorded until the file can be read |
+| An unreadable folder made its files "missing" | Anything the scan didn't come across counted as gone | Files in places that couldn't be looked at are left as they were, and counted (`unseen`) |
+| A drive dropping out partway through a scan did the same to the whole project | As above | The scan stops, says the project isn't reachable, and changes nothing |
+| Projects over the file limit | Files past the limit became "missing" | Left as they were |
+| The watcher didn't retry | After a scan with unreadable files, it waited for another change on disk | Tries again by itself: 30 seconds, then doubling up to 16 minutes |
+| A new file that was locked at first was later reported as changed | Its first successful read counted as an edit | Not a change; it's indexed and versioned when it can be read |
+| Files added since the last scan weren't in backups | Backups used the list as it was (noted in Phase 1) | Every project is checked for changes first, for the backup drive, scheduled exports and manual exports |
+| Edits that keep the size and date were invisible | No way to look for them | *Check every file's contents*, in the menu on the project's folder path |
+
+### Full check
+
+Reads every file in the project instead of trusting an unchanged size and date.
+What it finds goes in the timeline and history like any other change, worded
+"Content changed, but its size and date didn't". Some tools do that on purpose.
+It's also what damage on disk looks like, so the message says to compare with an
+earlier version.
+
+### Remaining concerns
+
+* **Not tried on Windows by hand:** a file held open by a real program, and a
+  drive unplugged in the middle of a scan.
+* **The full check is only run when asked for**, and it holds the vault while it
+  reads, so the app waits. Phase 4 (performance) should let it run in the
+  background.
+* **A folder that's there but empty** (a mount point with nothing mounted)
+  still looks like every file was deleted. Nothing is lost: the records and
+  versions stay, and the files are marked present again when they're back.

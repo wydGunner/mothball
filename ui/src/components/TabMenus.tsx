@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { LuPlus, LuFolderOpen, LuCopy, LuChevronDown, LuLink } from 'react-icons/lu';
+import { LuPlus, LuFolderOpen, LuCopy, LuChevronDown, LuLink, LuFileSearch } from 'react-icons/lu';
 import { revealPath, isTauri, type Project } from '../ipc';
 import { ProjectIcon, useToast } from './common';
 import { cx } from '../format';
@@ -63,7 +63,7 @@ export function NewTabButton({ projects, openIds, onOpen, onNew }: { projects: P
 }
 
 /** The project's path under its name; click for folder actions. */
-export function PathMenu({ path, linked, children }: { path: string; linked: boolean; children?: ReactNode }) {
+export function PathMenu({ path, linked, onCheck, children }: { path: string; linked: boolean; onCheck?: () => unknown; children?: ReactNode }) {
   const [open, setOpen] = useState(false);
   const ref = useDismiss(open, () => setOpen(false));
   const toast = useToast();
@@ -79,6 +79,7 @@ export function PathMenu({ path, linked, children }: { path: string; linked: boo
         <div className="dd-menu" role="menu" style={{ minWidth: 220, left: 0 }}>
           {isTauri && item(<LuFolderOpen size={14} />, 'Open in Explorer', () => revealPath(path))}
           {item(<LuCopy size={14} />, 'Copy path', async () => { await navigator.clipboard.writeText(path); toast('Path copied'); })}
+          {onCheck && item(<LuFileSearch size={14} />, 'Check every file’s contents', onCheck)}
           {children}
         </div>
       )}

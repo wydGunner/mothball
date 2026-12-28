@@ -80,7 +80,7 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "tags.list" => projects::all_tags(v),
 
         // files
-        "files.scan" => Ok(files::scan(v, &s(a, "projectId")?)?.json()),
+        "files.scan" => Ok(files::scan_opts(v, &s(a, "projectId")?, a.get("deep").and_then(|x| x.as_bool()).unwrap_or(false))?.json()),
         "files.list" => files::list(v, &s(a, "projectId")?, a),
         "files.dirs" => files::dirs(v, &s(a, "projectId")?),
         "files.get" => files::get(v, &s(a, "id")?),
@@ -344,7 +344,7 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         ),
 
         // backup & import
-        "backup.create" => backup::create_opts(
+        "backup.create" => files::refresh_all(v).and_then(|_| backup::create_opts(
             v,
             &PathBuf::from(s(a, "dest")?),
             os(a, "projectId").as_deref(),
@@ -354,7 +354,7 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
                 zip: a.get("zip").and_then(|x| x.as_bool()).unwrap_or(false),
                 auto: false,
             },
-        ),
+        )),
         "backup.inspect" => backup::inspect(v, &PathBuf::from(s(a, "path")?)),
         "backup.restorePreview" => backup::restore_preview(v, &PathBuf::from(s(a, "path")?), &s(a, "projectId")?),
         "backup.restoreFiles" => backup::restore_files(v, &PathBuf::from(s(a, "path")?), &s(a, "projectId")?, a.get("overwrite").and_then(|x| x.as_bool()).unwrap_or(false)),
@@ -363,7 +363,13 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "backup.pendingRestore" => Ok(Json::obj().with("pending", v.data_dir.join(backup::PENDING_DB).exists()).with("problem", backup::restore_problem(v))),
         "backup.schedule" => backup::schedule_get(v),
         "backup.setSchedule" => backup::schedule_set(v, a.get("schedule").unwrap_or(&Json::obj())),
-        "backup.runDue" => backup::run_due(v, a.get("force").and_then(|x| x.as_bool()).unwrap_or(false)),
+        "backup.runDue" => {
+            let force = a.get("force").and_then(|x| x.as_bool()).unwrap_or(false);
+            if backup::is_due(v, force)? {
+                files::refresh_all(v)?;
+            }
+            backup::run_due(v, force)
+        }
         "backup.verify" => backup::verify(&PathBuf::from(s(a, "path")?)),
         "drive.status" => drive::status(v),
         "drive.setSettings" => drive::set_settings(v, a.get("settings").unwrap_or(&Json::obj())),

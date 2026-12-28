@@ -34,6 +34,9 @@ pub struct Watcher {
     prints: HashMap<String, u64>,
     /// Projects whose walk is slow are checked less often.
     next_due: HashMap<String, Instant>,
+    /// Projects whose last scan couldn't read something, and how many times in
+    /// a row: tried again without waiting for another change, less and less often.
+    retries: HashMap<String, u32>,
 }
 
 pub fn settings(v: &Vault) -> DbResult<Json> {
@@ -145,6 +148,9 @@ impl Watcher {
             } else {
                 self.next_due.remove(&t.project_id);
             }
+            if t.recorded == Some(fp) {
+                self.retries.remove(&t.project_id); // caught up
+            }
             match self.prints.insert(t.project_id.clone(), fp) {
                 Some(prev) if prev != fp => out.push(t.project_id.clone()),
                 // first look: compare with what the last scan recorded
@@ -153,6 +159,20 @@ impl Watcher {
             }
         }
         out
+    }
+
+    /// After a scan: if it couldn't read everything, look again later even if
+    /// nothing else changes (30 s, then doubling up to 16 minutes).
+    fn scanned(&mut self, project_id: &str, all_read: bool) {
+        if all_read {
+            self.retries.remove(project_id);
+            return;
+        }
+        let n = self.retries.entry(project_id.to_string()).or_insert(0);
+        let wait = Duration::from_secs(30 << (*n).min(5));
+        *n += 1;
+        self.forget(project_id);
+        self.next_due.insert(project_id.to_string(), Instant::now() + wait);
     }
 
     /// Forget a project's fingerprint so the next check re-baselines it.
@@ -164,15 +184,20 @@ impl Watcher {
 /// Scans one project after the watcher saw a change (call WITH the lock).
 /// Returns whether the scan recorded any change.
 pub fn scan_changed(v: &Vault, project_id: &str) -> bool {
+    scan_reported(v, project_id).0
+}
+
+/// (whether anything changed, whether everything could be read)
+fn scan_reported(v: &Vault, project_id: &str) -> (bool, bool) {
     match files::scan(v, project_id) {
         Ok(r) => {
             let changed = r.changes() > 0;
             if changed {
                 let _ = bump(v);
             }
-            changed
+            (changed, r.errors.is_empty())
         }
-        Err(_) => false,
+        Err(_) => (false, false),
     }
 }
 
@@ -219,13 +244,15 @@ where
         eprintln!("[watch] {} targets, {} changed, {:?}", targets.len(), changed.len(), t0.elapsed());
     }
     for id in changed {
+        let mut all_read = true;
         with(&mut |v: &Vault| {
             let t = std::time::Instant::now();
-            scan_changed(v, &id);
+            all_read = scan_reported(v, &id).1;
             if dbg {
                 eprintln!("[watch] scanned {id} in {:?}", t.elapsed());
             }
         });
+        w.scanned(&id, all_read);
     }
     // pick up a changed interval right away
     with(&mut |v: &Vault| wait = interval(v));
@@ -284,5 +311,30 @@ mod tests {
         // switched off: nothing is scanned
         set_settings(&v, &Json::obj().with("enabled", false)).unwrap();
         assert!(!enabled(&v));
+    }
+
+    /// A scan that couldn't read something is tried again by itself, though
+    /// nothing else changes on disk.
+    #[test]
+    fn the_watcher_retries_what_it_couldnt_read() {
+        let (t, v) = vault();
+        let a = t.path().join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let f = a.join("x.txt");
+        std::fs::write(&f, "1").unwrap();
+        let pid = crate::projects::create(&v, crate::projects::NewProject { name: "A".into(), description: "".into(), category: "general".into(), status: "".into(), link_path: Some(a.clone()), module: Json::obj() }).unwrap().str_of("id").unwrap();
+        files::scan(&v, &pid).unwrap();
+        let m = std::sync::Mutex::new(v);
+        let mut w = Watcher::default();
+        pass(&mut w, |f| f(&m.lock().unwrap()));
+        std::fs::write(&f, "22").unwrap();
+        crate::drive::fault::set(&f, "read", std::io::ErrorKind::PermissionDenied);
+        pass(&mut w, |f| f(&m.lock().unwrap()));
+        crate::drive::fault::clear();
+        w.next_due.clear(); // the wait is over
+        pass(&mut w, |f| f(&m.lock().unwrap()));
+        let v = m.into_inner().unwrap();
+        let sha = v.db.one("SELECT sha256 FROM files", p![]).unwrap().unwrap().s("sha256");
+        assert_eq!(sha, crate::util::sha256_bytes(b"22"));
     }
 }

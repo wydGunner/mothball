@@ -188,18 +188,61 @@ pub(crate) fn is_cloud_placeholder(_m: &std::fs::Metadata) -> bool {
 pub struct Walk {
     pub files: BTreeMap<String, Seen>,
     pub errors: Vec<String>,
+    /// Places that couldn't be looked at: relative paths of folders and files
+    /// ("" = the whole project, or the walk stopped early). What's known to be
+    /// there may still be: not finding it in `files` says nothing.
+    pub unseen: Vec<String>,
+}
+impl Walk {
+    /// Whether `rel` is somewhere this walk couldn't look.
+    pub fn is_unseen(&self, rel: &str) -> bool {
+        self.unseen.iter().any(|u| u.is_empty() || rel == u || rel.strip_prefix(u.as_str()).is_some_and(|x| x.starts_with('/')))
+    }
+    fn failed(&mut self, root: &Path, p: &Path, e: &std::io::Error) {
+        // deleted between being listed and being looked at: simply gone (a
+        // whole drive going away is caught at the end of the walk)
+        if e.kind() == std::io::ErrorKind::NotFound && p != root {
+            return;
+        }
+        self.errors.push(format!("{}: {e}", p.display()));
+        self.unseen.push(rel_path(root, p).unwrap_or_default());
+    }
+}
+
+// The three ways a scan reads the disk, where tests can make them fail
+// (see `drive::fault`).
+fn list_dir(p: &Path) -> std::io::Result<std::fs::ReadDir> {
+    #[cfg(test)]
+    if let Some(e) = crate::drive::fault::get(p, "list") {
+        return Err(e);
+    }
+    std::fs::read_dir(p)
+}
+fn entry_meta(e: &std::fs::DirEntry) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(test)]
+    if let Some(e) = crate::drive::fault::get(&e.path(), "meta") {
+        return Err(e);
+    }
+    e.metadata()
+}
+fn read_hash(p: &Path) -> std::io::Result<String> {
+    #[cfg(test)]
+    if let Some(e) = crate::drive::fault::get(p, "read") {
+        return Err(e);
+    }
+    sha256_file(p)
 }
 
 /// Read-only walk. Never locks or opens files for writing, never follows
 /// symlinks/junctions (avoids loops and escaping the project root).
 pub fn walk(root: &Path, ig: &Ignore) -> Walk {
-    let mut w = Walk { files: BTreeMap::new(), errors: Vec::new() };
+    let mut w = Walk { files: BTreeMap::new(), errors: Vec::new(), unseen: Vec::new() };
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let rd = match std::fs::read_dir(&dir) {
+        let rd = match list_dir(&dir) {
             Ok(r) => r,
             Err(e) => {
-                w.errors.push(format!("{}: {e}", dir.display()));
+                w.failed(root, &dir, &e);
                 continue;
             }
         };
@@ -207,7 +250,7 @@ pub fn walk(root: &Path, ig: &Ignore) -> Walk {
             let ent = match ent {
                 Ok(e) => e,
                 Err(e) => {
-                    w.errors.push(format!("{}: {e}", dir.display()));
+                    w.failed(root, &dir, &e);
                     continue;
                 }
             };
@@ -216,7 +259,7 @@ pub fn walk(root: &Path, ig: &Ignore) -> Walk {
             let ft = match ent.file_type() {
                 Ok(t) => t,
                 Err(e) => {
-                    w.errors.push(format!("{}: {e}", path.display()));
+                    w.failed(root, &path, &e);
                     continue;
                 }
             };
@@ -229,19 +272,24 @@ pub fn walk(root: &Path, ig: &Ignore) -> Walk {
                     stack.push(path);
                 }
             } else if ft.is_file() && !ig.skip_file(&name, &rel) {
-                match ent.metadata() {
+                match entry_meta(&ent) {
                     Ok(m) => {
                         let mtime = m.modified().map(system_time_ms).unwrap_or(0);
                         w.files.insert(rel, Seen { size: m.len() as i64, mtime, cloud_only: is_cloud_placeholder(&m) });
                     }
-                    Err(e) => w.errors.push(format!("{}: {e}", path.display())),
+                    Err(e) => w.failed(root, &path, &e),
                 }
                 if w.files.len() > MAX_FILES_PER_PROJECT {
                     w.errors.push(format!("Stopped after {MAX_FILES_PER_PROJECT} files; add ignore rules for generated folders."));
+                    w.unseen.push(String::new());
                     return w;
                 }
             }
         }
+    }
+    // the drive went away while looking: nothing about what's missing is known
+    if !root.is_dir() {
+        w.unseen.push(String::new());
     }
     w
 }
@@ -262,6 +310,10 @@ pub struct ScanReport {
     pub versioned: usize,
     /// records dropped because an ignore rule now covers them
     pub dropped_ignored: usize,
+    /// known files in places that couldn't be read this time: left as they were
+    pub unseen: usize,
+    /// changed content behind an unchanged size and date (full checks only)
+    pub silent: usize,
 }
 
 impl ScanReport {
@@ -276,6 +328,8 @@ impl ScanReport {
             .with("needsReview", self.needs_review)
             .with("hashed", self.hashed)
             .with("versioned", self.versioned)
+            .with("unseen", self.unseen)
+            .with("silent", self.silent)
             .with("errors", Json::Arr(self.errors.iter().take(50).map(|e| Json::from(e.as_str())).collect()))
             .with("errorCount", self.errors.len())
     }
@@ -303,24 +357,52 @@ fn file_name_of(rel: &str) -> String {
 }
 
 pub fn scan(v: &Vault, project_id: &str) -> DbResult<ScanReport> {
+    scan_opts(v, project_id, false)
+}
+
+/// Brings every reachable project's file list up to date (before a backup, so
+/// files added a moment ago are in it). A project that can't be scanned is
+/// left as it is: the backup says so itself.
+pub fn refresh_all(v: &Vault) -> DbResult<()> {
+    for r in v.db.query("SELECT id FROM projects", p![])? {
+        refresh(v, &r.s("id"));
+    }
+    Ok(())
+}
+pub fn refresh(v: &Vault, project_id: &str) {
+    if scan(v, project_id).is_ok_and(|r| r.changes() > 0) {
+        let _ = crate::watch::bump(v);
+    }
+}
+
+/// `deep` reads every file instead of trusting an unchanged size and modified
+/// time. Finds edits by tools that put the old date back, and files damaged
+/// on disk. Slow for big projects.
+pub fn scan_opts(v: &Vault, project_id: &str, deep: bool) -> DbResult<ScanReport> {
     // viewing the past: the folder holds old files on purpose; record nothing
     if crate::timetravel::active(v, project_id) {
         return Ok(ScanReport::default());
     }
     let pr = v.db.one("SELECT root_path, ignore_globs FROM projects WHERE id=?", p![project_id])?.ok_or("Project not found")?;
     let root = PathBuf::from(pr.s("root_path"));
-    if !root.is_dir() {
+    let unreachable = || -> DbResult<ScanReport> {
         v.db.exec("UPDATE projects SET root_available=0 WHERE id=?", p![project_id])?;
-        return Err(format!(
+        Err(format!(
             "The project folder {} is not reachable (drive disconnected, renamed or deleted?). Nothing was changed. \
              Reconnect the drive or use \"Re-link folder\".",
             root.display()
-        ));
+        ))
+    };
+    if !root.is_dir() {
+        return unreachable();
     }
     let ig = Ignore::parse(&pr.s("ignore_globs"));
     let _p = crate::progress::begin("Reading the project's files", 0);
-    let w = walk(&root, &ig);
-    let mut rep = ScanReport { errors: w.errors, ..Default::default() };
+    let mut w = walk(&root, &ig);
+    if !root.is_dir() {
+        return unreachable(); // went away while looking
+    }
+    let mut rep = ScanReport { errors: std::mem::take(&mut w.errors), ..Default::default() };
     rep.total = w.files.len();
     crate::progress::set_total(w.files.len() as i64);
     let now = now_ms();
@@ -334,7 +416,7 @@ pub fn scan(v: &Vault, project_id: &str) -> DbResult<ScanReport> {
             return None;
         }
         let ap = safe_join(&root, rel).ok()?;
-        match sha256_file(&ap) {
+        match read_hash(&ap) {
             Ok(h) => {
                 rep.hashed += 1;
                 Some(h)
@@ -365,11 +447,26 @@ pub fn scan(v: &Vault, project_id: &str) -> DbResult<ScanReport> {
             // "racy timestamp" problem). last_seen is when we last read it; 2 s
             // also covers FAT/exFAT drives, which store times in 2 s steps.
             let settled = seen.mtime < r.i("last_seen") - 2000;
-            if !was_missing && r.i("size") == seen.size && r.i("mtime") == seen.mtime && r.os("sha256").is_some() && settled {
+            let same_stamp = !was_missing && r.i("size") == seen.size && r.i("mtime") == seen.mtime && r.os("sha256").is_some();
+            if same_stamp && settled && !deep {
                 continue;
             }
             let h = hash(rel, &mut rep);
-            let content_changed = h.is_some() && h != r.os("sha256");
+            if h.is_none() && r.os("sha256").is_some() {
+                // Couldn't be read (in use, no access, only in the cloud). Keep
+                // the old size and time: recording the new ones next to the old
+                // content would make this change look already seen, for good.
+                if was_missing {
+                    db.exec("UPDATE files SET state='present' WHERE id=?", p![fid.clone()])?;
+                    rep.restored += 1;
+                    event(v, project_id, &fid, "restored", "File is present again", None)?;
+                    changes.push(change("restored", &fid, rel));
+                }
+                continue;
+            }
+            // the first time its content could be read isn't a change to it
+            let content_changed = h.is_some() && r.os("sha256").is_some() && h != r.os("sha256");
+            let silent = content_changed && same_stamp && settled;
             db.exec(
                 "UPDATE files SET size=?, mtime=?, sha256=COALESCE(?, sha256), state='present', last_seen=?,
                    last_changed=CASE WHEN ? THEN ? ELSE last_changed END,
@@ -384,7 +481,9 @@ pub fn scan(v: &Vault, project_id: &str) -> DbResult<ScanReport> {
             // the content it had when it went missing, so it can be diffed
             if content_changed {
                 rep.modified += 1;
-                event_m(v, project_id, &fid, "modified", "Content changed outside Mothball", h.as_deref(), Some(seen.mtime))?;
+                rep.silent += silent as usize;
+                let what = if silent { "Content changed, but its size and date didn't" } else { "Content changed outside Mothball" };
+                event_m(v, project_id, &fid, "modified", what, h.as_deref(), Some(seen.mtime))?;
                 let mut c = change("modified", &fid, rel).with("to", h.clone().unwrap_or_default());
                 if let Some(old) = r.os("sha256") { c.set("from", old); }
                 changes.push(c);
@@ -399,7 +498,9 @@ pub fn scan(v: &Vault, project_id: &str) -> DbResult<ScanReport> {
         // 2. vanished (present in index, absent on disk) + previously missing
         let disk: HashSet<&String> = w.files.keys().collect();
         // files deleted through Mothball stay deleted; they don't take part in matching
-        let gone: Vec<&Row> = existing.iter().filter(|r| !disk.contains(&r.s("rel_path")) && r.s("state") != "deleted").collect();
+        // and files where the walk couldn't look are left exactly as they are
+        let (gone, unseen): (Vec<&Row>, Vec<&Row>) = existing.iter().filter(|r| !disk.contains(&r.s("rel_path")) && r.s("state") != "deleted").partition(|r| !w.is_unseen(&r.s("rel_path")));
+        rep.unseen = unseen.iter().filter(|r| r.s("state") == "present").count();
         // 3. brand-new paths
         let mut new_files: Vec<(String, i64, i64, Option<String>)> = Vec::new();
         for (rel, seen) in &w.files {
@@ -551,8 +652,9 @@ pub fn scan(v: &Vault, project_id: &str) -> DbResult<ScanReport> {
     // index text for new/changed rows (outside the scan tx keeps it short)
     let touched = v.db.query(
         "SELECT id FROM files WHERE project_id=? AND first_seen=?
+         UNION SELECT id FROM files WHERE project_id=? AND last_seen=?
          UNION SELECT file_id FROM file_events WHERE project_id=? AND at>=?",
-        p![project_id, now, project_id, now],
+        p![project_id, now, project_id, now, project_id, now],
     )?;
     v.db.tx(|_| {
         for r in &touched {
@@ -2703,5 +2805,115 @@ mod zip_import_tests {
         let r = crate::api::dispatch(&v, "files.import", &Json::obj().with("projectId", pid.as_str()).with("paths", paths())).unwrap();
         assert_eq!(r.get("imported").unwrap().as_arr().unwrap().len(), 1);
         assert!(root.join("Weapons.zip").exists());
+    }
+}
+
+/// Change detection (docs/RELIABILITY.md, phase 3).
+#[cfg(test)]
+mod detection_tests {
+    use super::*;
+
+    fn proj(files: &[(&str, &str)]) -> (crate::testutil::TempDir, Vault, PathBuf, String) {
+        let (t, v) = crate::testutil::vault();
+        let d = t.0.join("proj");
+        for (rel, s) in files {
+            let p = d.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, s).unwrap();
+            aged(&p, 60);
+        }
+        let pid = crate::api::dispatch(&v, "projects.create", &Json::obj().with("name", "P").with("category", "software").with("linkPath", d.to_string_lossy().to_string())).unwrap().str_of("id").unwrap();
+        scan(&v, &pid).unwrap();
+        (t, v, d, pid)
+    }
+    /// Same size, same date, different content: only a full check can tell.
+    #[test]
+    fn a_full_check_finds_changes_that_keep_the_date() {
+        let (_t, v, d, pid) = proj(&[("a.txt", "one"), ("b.txt", "bbb")]);
+        let f = d.join("a.txt");
+        let was = std::fs::metadata(&f).unwrap().modified().unwrap();
+        std::fs::write(&f, "two").unwrap();
+        std::fs::File::options().append(true).open(&f).unwrap().set_modified(was).unwrap();
+        assert_eq!(scan(&v, &pid).unwrap().modified, 0, "a normal check trusts size and date");
+        let r = scan_opts(&v, &pid, true).unwrap();
+        assert_eq!((r.modified, r.silent, r.hashed), (1, 1, 2));
+        let r = scan_opts(&v, &pid, true).unwrap();
+        assert_eq!((r.modified, r.silent), (0, 0), "reported once");
+        // the content from before is still in its history
+        let old = crate::versions::object_path(&v, &crate::util::sha256_bytes(b"one")).unwrap();
+        assert_eq!(std::fs::read(old).unwrap(), b"one");
+    }
+    /// Sets the modified time to `secs` ago.
+    fn aged(p: &Path, secs: u64) {
+        std::fs::File::options().append(true).open(p).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs)).unwrap();
+    }
+    fn states(v: &Vault) -> Vec<(String, String)> {
+        v.db.query("SELECT rel_path, state FROM files ORDER BY rel_path", p![]).unwrap().iter().map(|r| (r.s("rel_path"), r.s("state"))).collect()
+    }
+    use crate::drive::fault;
+    const DENIED: std::io::ErrorKind = std::io::ErrorKind::PermissionDenied;
+
+    /// The file is in use while it's checked: its change must be picked up by
+    /// a later scan, not recorded as "seen" with the old content.
+    #[test]
+    fn a_change_to_a_locked_file_is_not_lost() {
+        let (_t, v, d, pid) = proj(&[("a.txt", "one")]);
+        let f = d.join("a.txt");
+        std::fs::write(&f, "two, longer").unwrap();
+        aged(&f, 30);
+        fault::set(&f, "read", DENIED);
+        let r = scan(&v, &pid).unwrap();
+        fault::clear();
+        assert_eq!((r.modified, r.errors.len()), (0, 1));
+        let r = scan(&v, &pid).unwrap();
+        assert_eq!(r.modified, 1, "noticed once it can be read");
+        let row = v.db.one("SELECT * FROM files", p![]).unwrap().unwrap();
+        assert_eq!(row.os("sha256"), Some(crate::util::sha256_bytes(b"two, longer")));
+    }
+
+    /// A folder that can't be opened hides its files; it doesn't delete them.
+    #[test]
+    fn an_unreadable_folder_doesnt_make_its_files_missing() {
+        let (_t, v, d, pid) = proj(&[("a.txt", "a"), ("sub/b.txt", "b"), ("sub/deep/c.txt", "c"), ("subway.txt", "d")]);
+        std::fs::remove_file(d.join("subway.txt")).unwrap();
+        fault::set(&d.join("sub"), "list", DENIED);
+        let r = scan(&v, &pid).unwrap();
+        fault::clear();
+        assert_eq!(r.missing, 1, "only the one really deleted: {:?}", states(&v));
+        assert_eq!(r.unseen, 2);
+        assert!(!r.errors.is_empty());
+        std::fs::remove_file(d.join("sub/b.txt")).unwrap();
+        assert_eq!(scan(&v, &pid).unwrap().missing, 1, "real deletions there are noticed once it opens");
+    }
+
+    /// One file's details can't be read, or the drive drops out partway.
+    #[test]
+    fn failed_lookups_never_mean_missing() {
+        let (_t, v, d, pid) = proj(&[("a.txt", "a"), ("b.txt", "b")]);
+        fault::set(&d.join("a.txt"), "meta", DENIED);
+        let r = scan(&v, &pid).unwrap();
+        fault::clear();
+        assert_eq!(r.missing, 0, "{:?}", states(&v));
+        fault::set(&d, "list", std::io::ErrorKind::Other);
+        let r = scan(&v, &pid);
+        fault::clear();
+        assert!(r.map(|r| r.missing == 0).unwrap_or(true));
+        assert!(states(&v).iter().all(|s| s.1 == "present"));
+    }
+
+    /// A new file that was locked at first: reading it later isn't a "change".
+    #[test]
+    fn a_new_file_read_late_is_added_once_not_modified() {
+        let (_t, v, d, pid) = proj(&[("a.txt", "a")]);
+        let f = d.join("new.txt");
+        std::fs::write(&f, "hello").unwrap();
+        fault::set(&f, "read", DENIED);
+        assert_eq!(scan(&v, &pid).unwrap().added, 1);
+        fault::clear();
+        let r = scan(&v, &pid).unwrap();
+        assert_eq!(r.modified, 0);
+        let row = v.db.one("SELECT * FROM files WHERE rel_path='new.txt'", p![]).unwrap().unwrap();
+        assert_eq!(row.os("sha256"), Some(crate::util::sha256_bytes(b"hello")));
+        assert!(!crate::versions::list(&v, &row.s("id")).unwrap().as_arr().unwrap().is_empty(), "and versioned");
     }
 }

@@ -1850,7 +1850,19 @@ pub fn enqueue(job: Job) -> DbResult<Json> {
 
 pub fn run_job(w: With, job: &Job, progress: Progress) -> Json {
     let r = match job {
-        Job::Backup => backup(w, progress),
+        Job::Backup => {
+            // files added since the last check belong in it too; one project
+            // at a time, so the app stays usable in between
+            let ids = with(w, |v| Ok(v.db.query("SELECT id FROM projects", p![])?.iter().map(|r| r.s("id")).collect::<Vec<_>>())).unwrap_or_default();
+            for (i, id) in ids.iter().enumerate() {
+                progress("Looking for changes", i as i64, ids.len() as i64, 0);
+                let _ = with(w, |v| {
+                    crate::files::refresh(v, id);
+                    Ok(())
+                });
+            }
+            backup(w, progress)
+        }
         Job::Verify => verify(w, progress),
         Job::RestoreProject { dest, run, project, overwrite } => restore_project(w, dest.as_deref(), run, project, *overwrite, progress),
         Job::RestoreAll { dest, run } => restore_all(w, dest.as_deref(), run, progress),
@@ -2622,5 +2634,18 @@ mod tests {
         let r = restore_all(&w, None, &only_run(&drive), &quiet).unwrap();
         assert!(!ok(&r));
         assert!(r.get("errorCount").and_then(|x| x.as_i64()).unwrap_or(0) >= 70, "{}", r.pretty());
+    }
+
+    /// Files added since the last scan are in the backup too.
+    #[test]
+    fn a_backup_includes_files_added_since_the_last_scan() {
+        let (_t, v, d, pid, drive) = setup();
+        let w = sync(&v);
+        fs::write(d.join("brand new.gsc"), "new()").unwrap();
+        let r = run_job(&w, &Job::Backup, &quiet);
+        assert!(ok(&r), "{}", r.pretty());
+        fs::remove_file(d.join("brand new.gsc")).unwrap();
+        restore_project(&w, None, &only_run(&drive), &pid, false, &quiet).unwrap();
+        assert_eq!(fs::read_to_string(d.join("brand new.gsc")).unwrap(), "new()");
     }
 }

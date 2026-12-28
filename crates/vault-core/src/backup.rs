@@ -681,6 +681,13 @@ pub fn schedule_set(v: &Vault, s: &Json) -> DbResult<Json> {
     schedule_get(v)
 }
 
+/// Whether [`run_due`] would make a backup now.
+pub fn is_due(v: &Vault, force: bool) -> DbResult<bool> {
+    let s = schedule_get(v)?;
+    let on = s.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+    Ok(force || (on && s.get("nextRun").and_then(|x| x.as_i64()).is_some_and(|n| n <= now_ms())))
+}
+
 /// Runs the scheduled backup if it is due. Returns what happened.
 pub fn run_due(v: &Vault, force: bool) -> DbResult<Json> {
     let s = schedule_get(v)?;

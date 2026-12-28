@@ -1462,6 +1462,12 @@ await step('Tabs "+": open another project in a tab; header folds; path menu', a
   // the path opens folder actions
   await page.locator('.pathbtn:visible').click();
   await page.locator('.pathmenu:visible .dd-item').filter({ hasText: 'Copy path' }).waitFor();
+  if (shots) await page.screenshot({ path: join(shots, 'x-path-menu.png') });
+  await page.locator('.pathmenu:visible .dd-item').filter({ hasText: 'Check every file' }).click();
+  await page.getByText(/Read all \d+ files: nothing unexpected/).waitFor({ timeout: 30000 });
+  await toastGone();
+  await page.locator('.pathmenu:visible .pathbtn').click();
+  await page.locator('.pathmenu:visible .dd-item').filter({ hasText: 'Copy path' }).waitFor();
   await page.keyboard.press('Escape');
   // fold the header to one line; remembered after a reload
   await page.locator('.phead-fold:visible').click();
