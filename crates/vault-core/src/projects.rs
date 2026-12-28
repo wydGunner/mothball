@@ -525,6 +525,14 @@ pub fn update(v: &Vault, id: &str, patch: &Json) -> DbResult<Json> {
             db.exec("UPDATE projects SET group_name=? WHERE id=?", p![g, id])?;
         }
         if let Some(m) = patch.get("module") {
+            // the print history has its own commands: a form that doesn't send it
+            // (or was open while a print finished) must not drop it
+            let mut m = m.clone();
+            if m.get("printLog").is_none() {
+                if let Some(log) = Json::parse(&before.s("module_json")).ok().and_then(|b| b.get("printLog").cloned()) {
+                    m.set("printLog", log);
+                }
+            }
             db.exec("UPDATE projects SET module_json=? WHERE id=?", p![m.to_string(), id])?;
         }
         if let Some(Json::Arr(tags)) = patch.get("tags") {

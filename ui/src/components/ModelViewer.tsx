@@ -44,6 +44,72 @@ const hex = (h: string): [number, number, number] => {
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
 };
 
+/** Puts a mesh on a WebGL context; `draw` paints it from an angle. */
+function meshScene(gl: WebGLRenderingContext, mesh: MeshData) {
+  const bin = atob(mesh.data);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const pos = new Float32Array(bytes.buffer);
+  // Z-up (STL/3MF) → Y-up view; flat normals per triangle
+  const P = new Float32Array(pos.length), N = new Float32Array(pos.length);
+  for (let i = 0; i < pos.length; i += 3) { P[i] = pos[i]; P[i + 1] = pos[i + 2]; P[i + 2] = -pos[i + 1]; }
+  for (let t = 0; t < P.length; t += 9) {
+    const ax = P[t + 3] - P[t], ay = P[t + 4] - P[t + 1], az = P[t + 5] - P[t + 2];
+    const bx = P[t + 6] - P[t], by = P[t + 7] - P[t + 1], bz = P[t + 8] - P[t + 2];
+    let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+    const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+    for (let k = 0; k < 3; k++) { N[t + k * 3] = nx; N[t + k * 3 + 1] = ny; N[t + k * 3 + 2] = nz; }
+  }
+  const sh = (type: number, src: string) => { const s = gl.createShader(type)!; gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const prog = gl.createProgram()!;
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog); gl.useProgram(prog);
+  const buf = (data: Float32Array, name: string) => {
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, name); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+    return b;
+  };
+  const b1 = buf(P, 'p'), b2 = buf(N, 'n');
+  const [mnx, mny, mnz] = mesh.min, [mxx, mxy, mxz] = mesh.max;
+  const cx = (mnx + mxx) / 2, cy = (mnz + mxz) / 2, cz = -(mny + mxy) / 2;
+  const radius = Math.max(mxx - mnx, mxy - mny, mxz - mnz) / 2 || 1;
+  const uMvp = gl.getUniformLocation(prog, 'mvp'), uModel = gl.getUniformLocation(prog, 'model'), uColor = gl.getUniformLocation(prog, 'color');
+  gl.enable(gl.DEPTH_TEST);
+  const draw = (w: number, h: number, v: { yaw: number; pitch: number; zoom: number }) => {
+    gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const model = mul(mul(rotX(v.pitch), rotY(v.yaw)), mul(scale(1 / radius), trans(-cx, -cy, -cz)));
+    const mvp = mul(mul(persp(0.75, w / Math.max(h, 1), 0.05, 50), trans(0, 0, -2.9 / v.zoom)), model);
+    gl.uniformMatrix4fv(uMvp, false, mvp); gl.uniformMatrix4fv(uModel, false, model);
+    gl.uniform3fv(uColor, hex(getTheme().a1));
+    gl.drawArrays(gl.TRIANGLES, 0, P.length / 3);
+  };
+  return { draw, dispose: () => { gl.deleteBuffer(b1); gl.deleteBuffer(b2); gl.deleteProgram(prog); } };
+}
+
+// one at a time: browsers only keep a few WebGL contexts alive
+let queue: Promise<unknown> = Promise.resolve();
+/** A still picture of a model file, for lists. Null if it can't be drawn. */
+export function meshPicture(fileId: string, w = 360, h = 240): Promise<string | null> {
+  const run = async () => {
+    try {
+      const mesh = await call<MeshData>('files.mesh', { id: fileId });
+      const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+      const gl = cv.getContext('webgl', { antialias: true, alpha: true, preserveDrawingBuffer: true });
+      if (!gl) return null;
+      const sc = meshScene(gl, mesh);
+      // far enough back that the whole box around the model fits, whichever way it's turned
+      const d = mesh.max.map((x, i) => x - mesh.min[i]);
+      sc.draw(w, h, { yaw: -0.6, pitch: 0.45, zoom: 1.06 * (Math.max(...d) || 1) / (Math.hypot(...d) || 1) });
+      const url = cv.toDataURL('image/png');
+      sc.dispose(); gl.getExtension('WEBGL_lose_context')?.loseContext();
+      return url;
+    } catch { return null; }
+  };
+  const r = queue.then(run, run);
+  queue = r;
+  return r;
+}
+
 /** WebGL preview of STL / OBJ / 3MF meshes: drag to rotate, wheel to zoom, double-click to reset. */
 export function ModelViewer({ fileId, size, auto }: { fileId: string; size: number; auto: boolean }) {
   const [want, setWant] = useState(auto);
@@ -66,53 +132,19 @@ export function ModelViewer({ fileId, size, auto }: { fileId: string; size: numb
     if (!mesh || !cv) return;
     const gl = cv.getContext('webgl', { antialias: true, alpha: true });
     if (!gl) { setErr('3D preview needs WebGL, which is not available here.'); return; }
-    const bin = atob(mesh.data);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const pos = new Float32Array(bytes.buffer);
-    // Z-up (STL/3MF) → Y-up view; flat normals per triangle
-    const P = new Float32Array(pos.length), N = new Float32Array(pos.length);
-    for (let i = 0; i < pos.length; i += 3) { P[i] = pos[i]; P[i + 1] = pos[i + 2]; P[i + 2] = -pos[i + 1]; }
-    for (let t = 0; t < P.length; t += 9) {
-      const ax = P[t + 3] - P[t], ay = P[t + 4] - P[t + 1], az = P[t + 5] - P[t + 2];
-      const bx = P[t + 6] - P[t], by = P[t + 7] - P[t + 1], bz = P[t + 8] - P[t + 2];
-      let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
-      const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
-      for (let k = 0; k < 3; k++) { N[t + k * 3] = nx; N[t + k * 3 + 1] = ny; N[t + k * 3 + 2] = nz; }
-    }
-    const sh = (type: number, src: string) => { const s = gl.createShader(type)!; gl.shaderSource(s, src); gl.compileShader(s); return s; };
-    const prog = gl.createProgram()!;
-    gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(prog); gl.useProgram(prog);
-    const buf = (data: Float32Array, name: string) => {
-      const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-      const loc = gl.getAttribLocation(prog, name); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
-      return b;
-    };
-    const b1 = buf(P, 'p'), b2 = buf(N, 'n');
-    const [mnx, mny, mnz] = mesh.min, [mxx, mxy, mxz] = mesh.max;
-    const cx = (mnx + mxx) / 2, cy = (mnz + mxz) / 2, cz = -(mny + mxy) / 2;
-    const radius = Math.max(mxx - mnx, mxy - mny, mxz - mnz) / 2 || 1;
-    const uMvp = gl.getUniformLocation(prog, 'mvp'), uModel = gl.getUniformLocation(prog, 'model'), uColor = gl.getUniformLocation(prog, 'color');
-    gl.enable(gl.DEPTH_TEST);
+    const scene = meshScene(gl, mesh);
     const draw = () => {
       const dpr = window.devicePixelRatio || 1;
       const w = cv.clientWidth, h = cv.clientHeight;
       if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
-      gl.viewport(0, 0, cv.width, cv.height);
-      gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      const v = view.current;
-      const model = mul(mul(rotX(v.pitch), rotY(v.yaw)), mul(scale(1 / radius), trans(-cx, -cy, -cz)));
-      const mvp = mul(mul(persp(0.75, w / Math.max(h, 1), 0.05, 50), trans(0, 0, -2.9 / v.zoom)), model);
-      gl.uniformMatrix4fv(uMvp, false, mvp); gl.uniformMatrix4fv(uModel, false, model);
-      gl.uniform3fv(uColor, hex(getTheme().a1));
-      gl.drawArrays(gl.TRIANGLES, 0, P.length / 3);
+      scene.draw(w, h, view.current);
     };
     redraw.current = draw;
     draw();
     const ro = new ResizeObserver(draw); ro.observe(cv);
     const onTheme = () => draw();
     window.addEventListener('pv-theme', onTheme);
-    return () => { ro.disconnect(); window.removeEventListener('pv-theme', onTheme); gl.deleteBuffer(b1); gl.deleteBuffer(b2); gl.deleteProgram(prog); };
+    return () => { ro.disconnect(); window.removeEventListener('pv-theme', onTheme); scene.dispose(); };
   }, [mesh]);
 
   const drag = useRef<{ x: number; y: number } | null>(null);

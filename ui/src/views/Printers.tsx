@@ -11,6 +11,8 @@ export interface PrinterStatus {
   state: 'connecting' | 'online' | 'offline' | 'error'; message?: string; updatedAt?: number;
   stage?: string; job?: string; progress?: number; remainingMin?: number; layer?: number; totalLayers?: number;
   nozzle?: number; bed?: number; error?: string; hms?: number; spools?: Spool[];
+  /** the plate being printed, when that can be told */
+  plate?: { projectId: string; fileId: string; plate: number };
 }
 export interface Spool { key?: string; slot?: string; type?: string; brand?: string; color?: string; remain?: number; weight?: number; active?: boolean; grams?: number }
 export interface PrintRecord {
@@ -35,7 +37,7 @@ export function SpoolChip({ s, showLeft }: { s: Spool; showLeft?: boolean }) {
 /** Grams for a finished print: measured from spool levels, else the slicer's estimate. */
 export const printGrams = (h: PrintRecord) => (h.grams ? `${h.grams} g` : h.estimatedGrams ? `~${Math.round(h.estimatedGrams)} g (sliced)` : '');
 
-const ACTIVE = new Set(['prepare', 'running', 'pause', 'slicing']);
+export const ACTIVE = new Set(['prepare', 'running', 'pause', 'slicing']);
 export const fmtMin = (m: number) => (m >= 60 ? `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, '0')}m` : `${m}m`);
 const when = (ms: number) => new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 

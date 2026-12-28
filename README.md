@@ -32,6 +32,12 @@ They follow the file when it's renamed or moved.
 
 ![A 3D print project with a file's purpose, warning and 3D preview](docs/images/files.png)
 
+**Knows what's left to print.** 3D printing projects list every plate in their
+Bambu Studio files, with its picture, parts, time and filament. Plates are checked
+off by hand or by your printer, and you can see how much filament is still needed.
+
+![The plates of a 3D print project, one of them printing](docs/images/prints.png)
+
 **Shows what changed and why.** Edits made in any program are noticed. Compare
 versions, undo one change, or put a whole project back to an earlier point.
 
@@ -80,8 +86,8 @@ Settings → **Printers** → *Add printer*: the printer's IP address, serial nu
 and LAN access code (all shown on the printer; the serial is also in Bambu
 Studio under the device). Mothball then shows what's printing, progress and time
 left on the dashboard, and when a print finishes, fails or is stopped it is added
-to the print history and timeline of the project whose model or plate file has
-the same name. Prints that match no project wait in the dashboard's printer panel
+to the print history and timeline of the project whose model, plate file or named
+plate it was, and that plate is checked off in the project's Prints tab. Prints that match no project wait in the dashboard's printer panel
 to be assigned (optionally remembered for next time). Loaded filament (AMS slots and
 external spool: type, colour, amount left on Bambu spools) shows live, and each
 print records what it used: grams measured from Bambu spool levels when Mothball

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
-import { LuLayoutDashboard, LuFiles, LuNotebookPen, LuListTodo, LuHistory, LuGitBranch, LuRefreshCw, LuTriangleAlert, LuStar, LuChevronDown, LuChevronRight, LuCircleCheck, LuShieldCheck } from 'react-icons/lu';
+import { LuLayoutDashboard, LuFiles, LuNotebookPen, LuListTodo, LuHistory, LuGitBranch, LuRefreshCw, LuTriangleAlert, LuStar, LuChevronDown, LuChevronRight, LuCircleCheck, LuShieldCheck, LuPrinter } from 'react-icons/lu';
 import { call, pickFolder, onFileDrop, type Project, type ScanReport } from '../ipc';
 import { PathMenu } from '../components/TabMenus';
 import { TimeTravelBar } from './TimeTravel';
@@ -13,14 +13,16 @@ import { Overview } from './Overview';
 import { FilesTab } from './Files';
 import { NotesTab } from './Notes';
 import { TasksTab } from './Tasks';
+import { PrintsTab } from './Prints';
 import { TimelineTab } from './Timeline';
 import { GitTab } from './Git';
 import { HistoryTab, CheckpointButton } from './History';
 import { ImportDialog } from './Import';
 
-export type Tab = 'overview' | 'files' | 'notes' | 'tasks' | 'timeline' | 'backups' | 'git';
+export type Tab = 'overview' | 'prints' | 'files' | 'notes' | 'tasks' | 'timeline' | 'backups' | 'git';
 const TABS: { id: Tab; label: string; icon: ReactElement }[] = [
   { id: 'overview', label: 'Overview', icon: <LuLayoutDashboard /> },
+  { id: 'prints', label: 'Prints', icon: <LuPrinter /> },
   { id: 'files', label: 'Files', icon: <LuFiles /> },
   { id: 'notes', label: 'Notes', icon: <LuNotebookPen /> },
   { id: 'tasks', label: 'Tasks & bugs', icon: <LuListTodo /> },
@@ -28,6 +30,9 @@ const TABS: { id: Tab; label: string; icon: ReactElement }[] = [
   { id: 'backups', label: 'Backups', icon: <LuShieldCheck /> },
   { id: 'git', label: 'Git', icon: <LuGitBranch /> },
 ];
+
+/** Prints is only there for 3D printing projects. */
+const tabsFor = (category?: string) => TABS.filter((t) => t.id !== 'prints' || category === '3d-printing');
 
 const AUTO_SCAN_MS = 60_000;
 
@@ -43,6 +48,7 @@ export interface ProjectCtx {
   openTask: (id: string) => void;
   openFiles: (group?: string) => void;
   openTimeline: () => void;
+  openPrints: () => void;
   fileGroup?: string;
   focus?: Focus;
 }
@@ -60,6 +66,11 @@ export function ProjectView({ nav, id, tab: initialTab, focus: initialFocus, act
   const [timerTick, setTimerTick] = useState(0);
   useEffect(() => { const f = () => setTimerTick((t) => t + 1); window.addEventListener('pv:timer', f); return () => window.removeEventListener('pv:timer', f); }, []);
   const [focus, setFocus] = useState(initialFocus);
+  const tabs = tabsFor(project?.category);
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  // the project's type was changed while its Prints tab was open
+  useEffect(() => { if (project && tab === 'prints' && project.category !== '3d-printing') setTab('overview'); }, [project?.category, tab]);
   const [scanning, setScanning] = useState(false);
   const [scanTick, setScanTick] = useState(0);
   const [dropping, setDropping] = useState(false);
@@ -141,7 +152,7 @@ export function ProjectView({ nav, id, tab: initialTab, focus: initialFocus, act
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
       if (!activeRef.current) return;
-      if (e.altKey && /^[1-7]$/.test(e.key)) { e.preventDefault(); setTab(TABS[Number(e.key) - 1].id); }
+      if (e.altKey && /^[1-8]$/.test(e.key)) { const t = tabsRef.current[Number(e.key) - 1]; if (t) { e.preventDefault(); setTab(t.id); } }
       if (e.key === 'F5') { e.preventDefault(); scan(false); }
     };
     window.addEventListener('keydown', k);
@@ -158,6 +169,7 @@ export function ProjectView({ nav, id, tab: initialTab, focus: initialFocus, act
     openTask: (tid) => { setFocus({ type: 'task', id: tid }); setTab('tasks'); },
     openFiles: (g) => { setFocus(undefined); setFileGroup(g || 'all'); setTab('files'); },
     openTimeline: () => setTab('timeline'),
+    openPrints: () => setTab('prints'),
     fileGroup,
     keepFilesAlive: setFilesVisited,
   };
@@ -187,7 +199,7 @@ export function ProjectView({ nav, id, tab: initialTab, focus: initialFocus, act
         </div>
       )}
       <div className="tabs" role="tablist">
-        {TABS.map((t, i) => (
+        {tabs.map((t, i) => (
           <button key={t.id} role="tab" className={cx(tab === t.id && 'on')} onClick={() => setTab(t.id)} title={`Alt+${i + 1}`}>
             {t.icon}{t.label}
             {t.id === 'files' && (project.missingFiles + project.pendingReviews + (project.staleDocs || 0) > 0) && <span className="badge warn" title="Missing files, file matches to confirm, or notes that may be out of date">{project.missingFiles + project.pendingReviews + (project.staleDocs || 0)}</span>}
@@ -201,6 +213,7 @@ export function ProjectView({ nav, id, tab: initialTab, focus: initialFocus, act
         {tab === 'overview' && <Overview ctx={ctx} />}
         {/* stays mounted while it has open editors */}
         {(tab === 'files' || filesVisited) && <div style={{ display: tab === 'files' ? 'contents' : 'none' }}><FilesTab ctx={ctx} /></div>}
+        {tab === 'prints' && <PrintsTab ctx={ctx} />}
         {tab === 'notes' && <NotesTab ctx={ctx} />}
         {tab === 'tasks' && <TasksTab ctx={ctx} />}
         {tab === 'timeline' && <TimelineTab ctx={ctx} />}

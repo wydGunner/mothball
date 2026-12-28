@@ -355,6 +355,7 @@ fn status_json(p: &Printer, l: Option<&Live>) -> Json {
         let stage = r.str_of("gcode_state").unwrap_or_default();
         j.set("stage", stage.to_lowercase());
         j.set("job", Some(job_name(r)).filter(|s| !s.is_empty()));
+        j.set("file", r.str_of("gcode_file"));
         j.set("progress", num(r, "mc_percent").map(|n| n as i64));
         j.set("remainingMin", num(r, "mc_remaining_time").map(|n| n as i64));
         j.set("layer", num(r, "layer_num").map(|n| n as i64));
@@ -375,9 +376,35 @@ pub fn raw(v: &Vault, id: &str) -> DbResult<Json> {
     Ok(m.get(id).map(|l| l.report.clone()).unwrap_or(Json::obj()))
 }
 
+type Playing = HashMap<(String, String), (Instant, Option<crate::prints::PlateRef>)>;
+/// The plate a running job is. Asked every few seconds by the window, so the
+/// answer is kept for half a minute.
+fn playing(v: &Vault, job: &str, file: &str) -> Option<crate::prints::PlateRef> {
+    static SEEN: std::sync::OnceLock<Mutex<Playing>> = std::sync::OnceLock::new();
+    let k = (format!("{}|{job}", v.data_dir.display()), file.to_string());
+    let mut m = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    m.retain(|_, x| x.0.elapsed() < Duration::from_secs(30));
+    if let Some(x) = m.get(&k) {
+        return x.1.clone();
+    }
+    let pid = match_project(v, job).ok().flatten();
+    let at = pid.and_then(|p| crate::prints::find_plate(v, Some(&p), job, file).ok().flatten());
+    m.insert(k, (Instant::now(), at.clone()));
+    at
+}
+
 pub fn list(v: &Vault) -> DbResult<Json> {
-    let m = live().lock().unwrap_or_else(|e| e.into_inner());
-    Ok(Json::Arr(configs(v)?.iter().map(|p| status_json(p, m.get(&p.id))).collect()))
+    let cfgs = configs(v)?;
+    let mut out: Vec<Json> = {
+        let m = live().lock().unwrap_or_else(|e| e.into_inner());
+        cfgs.iter().map(|p| status_json(p, m.get(&p.id))).collect()
+    };
+    for j in out.iter_mut().filter(|j| matches!(j.str_of("stage").as_deref(), Some("prepare" | "running" | "pause" | "slicing"))) {
+        if let Some(at) = playing(v, &j.str_of("job").unwrap_or_default(), &j.str_of("file").unwrap_or_default()) {
+            j.set("plate", Json::obj().with("projectId", at.project_id).with("fileId", at.file_id).with("plate", at.plate));
+        }
+    }
+    Ok(Json::Arr(out))
 }
 
 // ---------------------------------------------------------------- MQTT 3.1.1 (the part needed here)
@@ -679,6 +706,10 @@ pub fn match_project(v: &Vault, name: &str) -> DbResult<Option<String>> {
             return Ok(Some(pid.clone()));
         }
     }
+    // "Clock_Red parts": the file's name plus the plate's
+    if let Some(at) = crate::prints::find_plate(v, None, name, "")? {
+        return Ok(Some(at.project_id));
+    }
     let rows = v.db.query(
         "SELECT DISTINCT f.project_id, p.category, f.name FROM files f JOIN projects p ON p.id=f.project_id
          WHERE f.state='present' AND f.ext IN ('3mf','gcode','stl','obj','step','stp','f3d','scad','amf','ply')",
@@ -733,7 +764,11 @@ fn log_to_project(v: &Vault, pid: &str, h: &Json) -> DbResult<()> {
     let name = h.str_of("name").unwrap_or_default();
     let mins = h.get("minutes").and_then(|m| m.as_i64());
     let ended = h.get("endedAt").and_then(|x| x.as_i64()).unwrap_or_else(now_ms);
-    let mut notes = format!("{name} on {printer}");
+    // which plate it was: counted when it succeeded
+    let file = h.str_of("file").unwrap_or_default();
+    let plate = if result == "success" { crate::prints::finished(v, pid, &name, &file, ended)? } else { crate::prints::find_plate(v, Some(pid), &name, &file)? };
+    let what = plate.as_ref().map(|at| crate::prints::label(v, at)).filter(|l| !l.is_empty()).unwrap_or_else(|| name.clone());
+    let mut notes = format!("{what} on {printer}");
     let fils = h.get("filaments").and_then(|x| x.as_arr()).cloned().unwrap_or_default();
     let fils = if fils.is_empty() { h.get("estimatedFilaments").and_then(|x| x.as_arr()).cloned().unwrap_or_default() } else { fils };
     let fil_text: Vec<String> = fils.iter().map(|x| x.str_of("brand").or_else(|| x.str_of("type")).unwrap_or_default()).filter(|t| !t.is_empty()).collect();
@@ -760,44 +795,33 @@ fn log_to_project(v: &Vault, pid: &str, h: &Json) -> DbResult<()> {
             .with("filaments", Json::Arr(fils.clone()))
             .with("time", mins.map(fmt_minutes).unwrap_or_default())
             .with("source", "printer")
+            .with("fileId", plate.as_ref().map(|x| x.file_id.clone()))
+            .with("plate", plate.as_ref().map(|x| x.plate))
             .with("key", key),
     );
     module.set("printLog", Json::Arr(log));
     v.db.exec("UPDATE projects SET module_json=? WHERE id=?", p![module.to_string(), pid])?;
     let summary = match result.as_str() {
-        "success" => format!("Printed {name}"),
-        "stopped" => format!("Print stopped: {name}"),
-        _ => format!("Print failed: {name}"),
+        "success" => format!("Printed {what}"),
+        "stopped" => format!("Print stopped: {what}"),
+        _ => format!("Print failed: {what}"),
     };
     let detail = format!("{printer}{}", mins.map(|m| format!(" · {}", fmt_minutes(m))).unwrap_or_default());
     timeline::add(v, pid, "print", &summary, &detail, None, false)?;
     Ok(())
 }
 
-/// The slicer's filament estimate for this job, from the project's sliced
-/// .3mf with the job's name (plate from the printer's gcode file name).
+/// The slicer's filament estimate for this job, from the plate it was.
 fn sliced_estimate(v: &Vault, pid: &str, f: &Finished) -> Option<(f64, Vec<Json>)> {
-    let n = norm(&f.name);
-    let rows = v.db.query("SELECT f.rel_path, f.name, p.root_path FROM files f JOIN projects p ON p.id=f.project_id WHERE f.project_id=? AND f.ext='3mf' AND f.state='present'", p![pid]).ok()?;
-    let row = rows.into_iter().find(|r| {
-        let l = r.s("name").to_lowercase();
-        norm(l.strip_suffix(".gcode.3mf").or_else(|| l.strip_suffix(".3mf")).unwrap_or(&l)) == n
-    })?;
-    let path = crate::util::safe_join(std::path::Path::new(&row.s("root_path")), &row.s("rel_path")).ok()?;
-    let info = crate::models::threemf_info(&path).ok()?;
-    let plates = info.get("plates")?.as_arr()?.clone();
-    // "/data/Metadata/plate_2.gcode" → 2
-    let want = f.file.rsplit(['/', '\\']).next().and_then(|x| x.strip_prefix("plate_")).and_then(|x| x.split('.').next()).and_then(|x| x.parse::<i64>().ok());
-    let plate = match want {
-        Some(i) => plates.iter().find(|p| p.get("index").and_then(|x| x.as_i64()) == Some(i)).cloned(),
-        None if plates.len() == 1 => plates.first().cloned(),
-        None => None,
-    }?;
+    let at = crate::prints::find_plate(v, Some(pid), &f.name, &f.file).ok()??;
+    let list = crate::prints::list(v, pid).ok()?;
+    let file = list.get("files")?.as_arr()?.iter().find(|x| x.str_of("fileId").as_deref() == Some(at.file_id.as_str()))?.clone();
+    let plate = file.get("plates")?.as_arr()?.iter().find(|p| p.get("index").and_then(|x| x.as_i64()) == Some(at.plate))?.clone();
     let fils: Vec<Json> = plate.get("filaments").and_then(|x| x.as_arr()).cloned().unwrap_or_default().into_iter()
-        .filter(|x| x.get("usedG").and_then(|g| g.as_f64()).unwrap_or(0.0) > 0.0)
-        .map(|x| Json::obj().with("type", x.str_of("type")).with("color", x.str_of("color").and_then(|c| hex_color(&c))).with("grams", (x.get("usedG").and_then(|g| g.as_f64()).unwrap_or(0.0) * 10.0).round() / 10.0))
+        .filter(|x| x.get("grams").and_then(|g| g.as_f64()).unwrap_or(0.0) > 0.0)
+        .map(|x| Json::obj().with("type", x.str_of("type")).with("color", x.str_of("color").and_then(|c| hex_color(&c))).with("grams", x.get("grams").cloned()))
         .collect();
-    let total = plate.get("weightG").and_then(|x| x.as_f64()).filter(|w| *w > 0.0).unwrap_or_else(|| fils.iter().filter_map(|x| x.get("grams").and_then(|g| g.as_f64())).sum());
+    let total = plate.get("grams").and_then(|x| x.as_f64()).filter(|w| *w > 0.0).unwrap_or_else(|| fils.iter().filter_map(|x| x.get("grams").and_then(|g| g.as_f64())).sum());
     (total > 0.0).then_some(((total * 10.0).round() / 10.0, fils))
 }
 

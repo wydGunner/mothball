@@ -5,7 +5,7 @@ import {
   LuFileClock, LuSlidersHorizontal, LuClock, LuFolderX, LuFiles, LuPlug, LuMessageSquarePlus,
 } from 'react-icons/lu';
 import { DepsBody, depsSummary, type Dep } from './Deps';
-import { SpoolChip } from './Printers';
+import { PrintsCard } from './Prints';
 import { call, type Project } from '../ipc';
 import { KindIcon, Modal, StatusPill, TagInput, useAction, useLoad, useConfirm, useToast } from '../components/common';
 import { PictureDialog, useThumb } from './Dashboard';
@@ -110,17 +110,6 @@ export function moduleFor(key: string): { title: string; fields: FieldDef[] } | 
 }
 export const fieldsFor = (key: string): FieldDef[] => moduleFor(key)?.fields || [];
 
-/** Today as YYYY-MM-DD in local time (toISOString would give the UTC date). */
-const localToday = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
-/** A print log entry's date, in the same local format for printer and hand-logged entries. */
-const logDate = (e: { at?: number; date?: string }) => {
-  if (e.at) return new Date(e.at).toLocaleDateString();
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(e.date || '');
-  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).toLocaleDateString() : e.date || '';
-};
-/** Grams shown beside an entry only when no filament chip already says it. */
-const looseGrams = (e: { grams?: string; filaments?: { grams?: number }[] }) => (e.grams && !(e.filaments || []).some((f) => f.grams) ? e.grams : '');
-
 const PRINT_STATUS_DOT: Record<string, string> = { REPRINT_READY: 'on', TEST_FIT_PASSED: 'on', SLICED_UNTESTED: 'half', NEEDS_WORK: 'half' };
 
 export function Overview({ ctx }: { ctx: ProjectCtx }) {
@@ -164,7 +153,6 @@ export function Overview({ ctx }: { ctx: ProjectCtx }) {
   const mod = moduleFor(tkey);
   const filled = mod ? mod.fields.filter((f) => (p.module?.[f.key] || '').toString().trim()) : [];
   const custom = Object.entries((p.module?.custom || {}) as Record<string, string>).filter(([, v]) => v);
-  const printLog: any[] = p.module?.printLog || [];
   const nextTasks = (tasks.data || []).filter((t) => t.status !== 'done').slice(0, 5);
   const attention = (reviews.data?.length || 0) + (changed.data?.length || 0) + (missing.data?.length || 0) + (sugFolders.length ? 1 : 0);
   const ignoreFolders = async (dirs: { dir: string; anywhere: boolean }[], title: string, body: ReactNode) => {
@@ -208,7 +196,7 @@ export function Overview({ ctx }: { ctx: ProjectCtx }) {
   const timing = timer.data?.projectId === p.id;
   const [showTime, setShowTime] = useState(false);
   const timeShown = !!timeTotal || timing || showTime;
-  const detailsEmpty = !filled.length && !custom.length && !(p.category === '3d-printing' && printLog.length);
+  const detailsEmpty = !filled.length && !custom.length;
   const depsEmpty = depsRelevant && !deps.data?.length && !showDeps;
   // "Print details" → "print details", but "WoW addon details" / "IW4X mod details" keep their capitals
   const lowerFirst = (t: string) => (/^[A-Z][a-z]*(\s|$)/.test(t) ? t[0].toLowerCase() + t.slice(1) : t);
@@ -256,14 +244,14 @@ export function Overview({ ctx }: { ctx: ProjectCtx }) {
               <span className="k"><LuHistory /> Last change</span><span className="v">{timeline.data?.[0] ? ago(timeline.data[0].at) : '-'}</span>
               <span className="s">{timeline.data?.[0]?.summary.replace(/^File changes detected: /, '') || 'Nothing yet'}</span>
             </button>
-            <div className="ov2-card" title="Time on this project in the last 7 days (timer, logged time and file activity)">
+            {p.category === '3d-printing' ? <PrintsCard projectId={p.id} tick={ctx.scanTick} onOpen={ctx.openPrints} /> : <div className="ov2-card" title="Time on this project in the last 7 days (timer, logged time and file activity)">
               <span className="k"><LuClock /> Time</span><span className="v">{fmtHM(weekMs) || '0 min'}</span>
               {timeShown ? <span className="s">last 7 days{timeTotal ? ` · ${fmtHM(timeTotal)} in total` : ''}</span>
                 : <span className="s ov2-card-acts">
                   <button className="linklike" onClick={async () => { await act(() => call('time.start', { projectId: p.id })); window.dispatchEvent(new CustomEvent('pv:timer')); }}>Start timer</button>
                   <button className="linklike" onClick={() => setShowTime(true)}>Log time</button>
                 </span>}
-            </div>
+            </div>}
             <button className="ov2-card" onClick={() => ctx.openTask('')} title="Open Tasks & bugs">
               <span className="k"><LuListTodo /> Tasks</span><span className="v">{openCount ? `${openCount} open` : 'None open'}</span>
               <span className="s">{nextTasks[0] ? `Next: ${nextTasks[0].title}` : 'Add one so you know where to pick up'}</span>
@@ -394,14 +382,6 @@ export function Overview({ ctx }: { ctx: ProjectCtx }) {
                 ))}
               </>
             )}
-            {p.category === '3d-printing' && printLog.length > 0 && (
-              <div style={{ marginTop: 14 }}>
-                <h3>Print history <span className="dim small" style={{ fontWeight: 400 }}>{printLog.filter((e) => e.result === 'success').length} succeeded, {printLog.filter((e) => e.result !== 'success').length} failed</span></h3>
-                {printLog.slice(-4).reverse().map((e, i) => (
-                  <div key={i} className="row small" style={{ padding: '3px 0' }}>{e.result === 'success' ? <LuCircleCheck color="var(--ok)" /> : <LuCircleX color="var(--bad)" />}<span style={{ width: 90 }} title={e.source === 'printer' ? 'Logged automatically from the printer' : undefined}>{logDate(e)}</span><span className="grow muted">{e.notes}</span>{(e.filaments || []).map((f: any, j: number) => <SpoolChip key={j} s={f} />)}{looseGrams(e) && <span className="dim">{looseGrams(e)} g</span>}</div>
-                ))}
-              </div>
-            )}
         </> },
         { id: 'deps', icon: <LuPlug />, title: 'Dependencies', summary: depsSummary(deps.data), hidden: !depsRelevant || (!deps.data?.length && !showDeps), body: <DepsBody projectId={p.id} deps={deps.data} onChanged={() => setDepsTick((t) => t + 1)} /> },
         { id: 'time', icon: <LuClock />, summary: timeTotal ? `${fmtHM(timeTotal)} in total` : 'No time recorded yet', title: 'Time', hidden: !timeShown, body: <>
@@ -458,7 +438,7 @@ export function EditProjectDialog({ ctx, initialTab, onClose }: { ctx: ProjectCt
   const mod = moduleFor(ekey);
 
   const save = async () => {
-    const r = await act(() => call<Project>('projects.update', { id: p.id, patch: { ...f, status: customStatus.trim() || f.status, module } }));
+    const r = await act(() => call<Project>('projects.update', { id: p.id, patch: { ...f, status: customStatus.trim() || f.status, module: { ...module, printLog: undefined /* has its own commands, see Prints.tsx */ } } }));
     if (!r) return;
     if (pol) await act(() => call('versions.setPolicy', { projectId: p.id, policy: pol }));
     toast('Project saved', 'success');
@@ -518,7 +498,6 @@ export function EditProjectDialog({ ctx, initialTab, onClose }: { ctx: ProjectCt
             <div className="field" key={x.key}><label>{x.label}</label><textarea className="input" rows={3} value={module[x.key] || ''} placeholder={x.placeholder} onChange={(e) => setModule({ ...module, [x.key]: e.target.value })} /></div>
           ))}
         </> : <p className="muted small">This project type has no special fields. Use custom fields below, or change the project type under General.</p>}
-        {f.category === '3d-printing' && <PrintLog log={module.printLog || []} onChange={(printLog) => setModule({ ...module, printLog })} />}
         <CustomFields value={module.custom || {}} onChange={(custom) => setModule({ ...module, custom })} />
       </>}
 
@@ -536,31 +515,6 @@ export function EditProjectDialog({ ctx, initialTab, onClose }: { ctx: ProjectCt
         <textarea className="input code" rows={5} value={f.ignoreGlobs} onChange={(e) => setF({ ...f, ignoreGlobs: e.target.value })} />
       </>}
     </Modal>
-  );
-}
-
-function PrintLog({ log, onChange }: { log: any[]; onChange: (l: any[]) => void }) {
-  const [draft, setDraft] = useState({ date: localToday(), result: 'success', notes: '', grams: '', time: '' });
-  return (
-    <div style={{ marginTop: 6 }}>
-      <h3 style={{ marginBottom: 8 }}>Print history</h3>
-      {log.length === 0 && <div className="small dim" style={{ marginBottom: 8 }}>No prints logged yet.</div>}
-      {log.map((e, i) => (
-        <div key={i} className="row small" style={{ padding: '3px 0' }}>
-          {e.result === 'success' ? <LuCircleCheck color="var(--ok)" /> : <LuCircleX color="var(--bad)" />}
-          <span style={{ width: 90 }} title={e.source === 'printer' ? 'Logged automatically from the printer' : undefined}>{logDate(e)}</span><span className="grow">{e.notes}</span>{(e.filaments || []).map((f: any, j: number) => <SpoolChip key={j} s={f} />)}<span className="dim">{[looseGrams(e) && `${looseGrams(e)} g`, e.time].filter(Boolean).join(' · ')}</span>
-          <button className="btn ghost sm icon" title="Remove" onClick={() => onChange(log.filter((_, j) => j !== i))}><LuTrash2 /></button>
-        </div>
-      ))}
-      <div className="row" style={{ marginTop: 6 }}>
-        <input className="input" type="date" style={{ width: 140 }} value={draft.date} onChange={(e) => setDraft({ ...draft, date: e.target.value })} />
-        <select className="input" style={{ width: 110 }} value={draft.result} onChange={(e) => setDraft({ ...draft, result: e.target.value })}><option value="success">Success</option><option value="failure">Failure</option></select>
-        <input className="input" placeholder="Notes (settings, what went wrong…)" value={draft.notes} onChange={(e) => setDraft({ ...draft, notes: e.target.value })} />
-        <input className="input" style={{ width: 70 }} placeholder="g" value={draft.grams} onChange={(e) => setDraft({ ...draft, grams: e.target.value })} />
-        <input className="input" style={{ width: 80 }} placeholder="time" value={draft.time} onChange={(e) => setDraft({ ...draft, time: e.target.value })} />
-        <button className="btn" onClick={() => { onChange([...log, draft]); setDraft({ ...draft, notes: '', grams: '', time: '' }); }}><LuPlus /> Log</button>
-      </div>
-    </div>
   );
 }
 

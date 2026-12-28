@@ -8,7 +8,7 @@ import type { Nav } from '../main';
 import { Welcome, ImportChoice } from './Welcome';
 import { splitKey, typeKeyOf, typeLabel, withType, useTypes } from '../types';
 import { TypeSelect } from '../components/TypeSelect';
-import { PrinterButton, PrinterPanel, usePrinters, usePrintHistory } from './Printers';
+import { PrinterButton, PrinterPanel, fmtMin, usePrinters, usePrintHistory } from './Printers';
 import { LuPrinter } from 'react-icons/lu';
 
 type Sort = 'custom' | 'recent' | 'name' | 'updated' | 'created' | 'size' | 'progress';
@@ -43,8 +43,10 @@ export function Dashboard({ nav, onNew }: { nav: Nav; onNew: () => void }) {
   const allTags = useMemo(() => [...new Set(nav.projects.flatMap((p) => p.tags))].sort(), [nav.projects]);
   const dashStamp = nav.projects.map((p) => `${p.id}:${p.lastScanAt}:${p.fileCount}`).join('|');
   const dash = useLoad(() => call<DashData>('projects.dashboard', { limit: 15 }), [dashStamp]);
-  const [drawer, setDrawer] = useState<null | 'attention' | 'recent' | 'printers'>(null);
   const printers = usePrinters();
+  // printed / wanted, for 3D printing projects
+  const prints = useLoad(() => (nav.projects.some((p) => p.category === '3d-printing') ? call<Record<string, PrintSum>>('prints.summaries') : Promise.resolve({} as Record<string, PrintSum>)), [dashStamp, printers?.map((p) => `${p.stage}:${p.job}`).join(',')]);
+  const [drawer, setDrawer] = useState<null | 'attention' | 'recent' | 'printers'>(null);
   // reload history when a scan lands or a printer's job changes (a print just ended)
   const [printHistory, reloadHistory] = usePrintHistory(`${dashStamp}|${(printers || []).map((p) => `${p.stage}:${p.job}`).join(',')}`);
   const unassigned = printHistory.filter((h) => !h.projectId).length;
@@ -233,7 +235,7 @@ export function Dashboard({ nav, onNew }: { nav: Nav; onNew: () => void }) {
       {mode === 'grid' ? (
         <div className="pgrid">
           {sec.items.map((p) => (
-            <ProjectCard key={p.id} p={p} colors={colors} onOpen={(newTab) => nav.go({ view: 'project', id: p.id, newTab })} onMenu={(e) => ctx(e, p)} onFav={() => toggleFav(p)} onPictureChanged={nav.refreshProjects}
+            <ProjectCard key={p.id} p={p} prints={prints.data?.[p.id]} colors={colors} onOpen={(newTab) => nav.go({ view: 'project', id: p.id, newTab })} onMenu={(e) => ctx(e, p)} onFav={() => toggleFav(p)} onPictureChanged={nav.refreshProjects}
               dropSide={cardDrop?.id === p.id ? (cardDrop.after ? 'after' : 'before') : undefined}
               onCardDragOver={(after) => { if (cardDrop?.id !== p.id || cardDrop.after !== after) setCardDrop({ id: p.id, after }); }}
               onCardDrop={(dragId, after) => { setCardDrop(null); dropOnCard(dragId, p, after); }}
@@ -477,8 +479,10 @@ function RecentList({ data, nav }: { data?: DashData; nav: Nav }) {
 }
 
 /** A project card: its picture (print plate, cover image) or, for code, the file you touched last. */
-function ProjectCard({ p, colors, onOpen, onMenu, onFav, onPictureChanged, dropSide, onCardDragOver, onCardDrop, onCardDragEnd }: {
-  p: Project; colors: Record<string, string>; onOpen: (newTab?: boolean) => void; onMenu: (e: React.MouseEvent) => void; onFav: () => void; onPictureChanged: () => void;
+interface PrintSum { want: number; done: number; secondsLeft: number }
+
+function ProjectCard({ p, prints, colors, onOpen, onMenu, onFav, onPictureChanged, dropSide, onCardDragOver, onCardDrop, onCardDragEnd }: {
+  p: Project; prints?: PrintSum; colors: Record<string, string>; onOpen: (newTab?: boolean) => void; onMenu: (e: React.MouseEvent) => void; onFav: () => void; onPictureChanged: () => void;
   dropSide?: 'before' | 'after'; onCardDragOver: (after: boolean) => void; onCardDrop: (dragId: string, after: boolean) => void; onCardDragEnd: () => void;
 }) {
   const thumb = useThumb(p);
@@ -521,6 +525,7 @@ function ProjectCard({ p, colors, onOpen, onMenu, onFav, onPictureChanged, dropS
           <span>{p.fileCount} {p.fileCount === 1 ? 'file' : 'files'}</span>
           <span>{bytes(p.bytes)}</span>
           {p.status !== 'Active' && <StatusPill status={p.status} colors={colors} />}
+          {prints && <span title={prints.secondsLeft ? `${fmtMin(Math.round(prints.secondsLeft / 60))} of printing left` : undefined}><LuPrinter size={12} /> {prints.done === prints.want ? 'All printed' : `${prints.done} of ${prints.want} printed`}</span>}
           {p.openTasks > 0 && <span title="Open tasks"><LuListTodo size={12} /> {p.openTasks}</span>}
           {!p.rootAvailable && <span className="pc-warn" title={`Folder not reachable: ${p.rootPath}`}><LuTriangleAlert size={12} /> offline</span>}
           {attention > 0 && <span className="pc-warn" title={[p.missingFiles && `${p.missingFiles} missing`, p.pendingReviews && `${p.pendingReviews} file matches to confirm`, p.staleDocs && `${p.staleDocs} file notes may be out of date`].filter(Boolean).join(' · ')}><LuTriangleAlert size={12} /> Needs attention</span>}

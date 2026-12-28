@@ -348,6 +348,24 @@ ALTER TABLE snapshots ADD COLUMN expires_at INTEGER;
 ALTER TABLE timeline ADD COLUMN note TEXT NOT NULL DEFAULT '';
 ALTER TABLE file_events ADD COLUMN note TEXT NOT NULL DEFAULT '';
 "#,
+), (
+    11,
+    r#"
+-- What to print: progress per plate of a .3mf (plate 0 = a whole model file).
+-- `sig` is what the plate holds, so progress follows it when plates move.
+CREATE TABLE print_items (
+  file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  plate INTEGER NOT NULL,
+  sig TEXT NOT NULL DEFAULT '',
+  want INTEGER NOT NULL DEFAULT 1,
+  done INTEGER NOT NULL DEFAULT 0,
+  skipped INTEGER NOT NULL DEFAULT 0,
+  last_at INTEGER,
+  PRIMARY KEY (file_id, plate)
+);
+-- The plates of a .3mf by content, so big files aren't opened every time.
+CREATE TABLE plate_cache (sha256 TEXT PRIMARY KEY, version INTEGER NOT NULL, json TEXT NOT NULL);
+"#,
 )];
 
 pub fn current_version(db: &Db) -> DbResult<i64> {

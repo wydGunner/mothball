@@ -33,6 +33,7 @@
 │   backup.rs     verified metadata backups + Markdown export    │
 │   drive.rs      incremental backup drive (content-addressed)  │
 │   printers.rs   Bambu printer status (MQTT), print logging     │
+│   prints.rs     plates to print, progress, filament needs      │
 └───────────────────────────────────────────────────────────────┘
 ```
 

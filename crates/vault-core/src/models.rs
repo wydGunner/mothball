@@ -439,6 +439,187 @@ pub fn threemf_thumbnail(path: &Path) -> Option<String> {
     thumbnail_of(&mut Archive::open(path).ok()?)
 }
 
+/// The picture of one plate, as a data URL.
+pub fn threemf_plate_picture(path: &Path, plate: i64) -> Option<String> {
+    let mut a = Archive::open(path).ok()?;
+    let e = match a.find(&format!("Metadata/plate_{plate}.png")) {
+        Some(e) => e,
+        None if plate == 0 => return thumbnail_of(&mut a),
+        None => return None,
+    };
+    a.read(&e, 8 * 1024 * 1024).ok().map(|d| format!("data:image/png;base64,{}", crate::files::base64(&d)))
+}
+
+/// The plates of a Bambu Studio / OrcaSlicer .3mf: what each is called and holds,
+/// and once sliced, its time, weight and filament. Doesn't touch the meshes, so
+/// it's quick for any size. No "plates" when the file has none (other slicers).
+pub fn threemf_plates(path: &Path) -> DbResult<Json> {
+    let mut a = Archive::open(path)?;
+    let mut text = |name: &str, limit: usize| -> Option<String> {
+        let e = a.find(name)?;
+        a.read(&e, limit).ok().map(|d| String::from_utf8_lossy(&d).to_string())
+    };
+    let mut out = Json::obj();
+    // project-wide: printer, and the filament slots parts refer to
+    let mut slots: Vec<(String, String)> = Vec::new();
+    if let Some(j) = text("Metadata/project_settings.config", 32 << 20).and_then(|t| Json::parse(&t).ok()) {
+        for (k, label) in [("printer_model", "printer"), ("nozzle_diameter", "nozzle"), ("layer_height", "layerHeight"), ("sparse_infill_density", "infill"), ("enable_support", "supports"), ("curr_bed_type", "bed")] {
+            if let Some(x) = first_str(&j, k).filter(|x| !x.is_empty()) {
+                out.set(label, x);
+            }
+        }
+        let (types, colors) = (str_list(&j, "filament_type"), str_list(&j, "filament_colour"));
+        slots = (0..types.len().max(colors.len())).map(|i| (types.get(i).cloned().unwrap_or_default(), colors.get(i).cloned().unwrap_or_default())).collect();
+    }
+
+    // what's on each plate
+    #[derive(Default)]
+    struct Object {
+        name: String,
+        slots: Vec<usize>,
+    }
+    let mut objects: HashMap<String, Object> = HashMap::new();
+    let mut plates: std::collections::BTreeMap<i64, Json> = Default::default();
+    if let Some(t) = text("Metadata/model_settings.config", 64 << 20) {
+        #[derive(PartialEq, Clone, Copy)]
+        enum In {
+            Other,
+            Object,
+            Part,
+            Plate,
+        }
+        let mut at = In::Other;
+        let mut obj = String::new();
+        let mut cur: Option<(i64, String, Vec<String>)> = None;
+        let mut done: Vec<(i64, String, Vec<String>)> = Vec::new();
+        each_tag(&t, |tag, attrs| {
+            let kv = || (attr(attrs, "key").unwrap_or(""), attr(attrs, "value").unwrap_or(""));
+            match tag {
+                "object" => {
+                    at = In::Object;
+                    obj = attr(attrs, "id").unwrap_or("").to_string();
+                    objects.entry(obj.clone()).or_default();
+                }
+                "part" => at = In::Part,
+                "plate" => {
+                    at = In::Plate;
+                    done.extend(cur.replace((0, String::new(), Vec::new())));
+                }
+                "assemble" => at = In::Other,
+                "metadata" => match (at, kv()) {
+                    (In::Object, ("name", n)) => objects.entry(obj.clone()).or_default().name = unescape(n),
+                    (In::Object | In::Part, ("extruder", n)) => {
+                        // 0 or missing means "same as the object"
+                        if let Some(n) = n.parse::<usize>().ok().filter(|n| *n > 0) {
+                            let o = objects.entry(obj.clone()).or_default();
+                            if !o.slots.contains(&n) {
+                                o.slots.push(n);
+                            }
+                        }
+                    }
+                    (In::Plate, (k, x)) => {
+                        if let Some(c) = cur.as_mut() {
+                            match k {
+                                "plater_id" => c.0 = x.parse().unwrap_or(0),
+                                "plater_name" => c.1 = unescape(x).trim().to_string(),
+                                "object_id" => c.2.push(x.to_string()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        });
+        done.extend(cur);
+        for (index, name, ids) in done.into_iter().filter(|p| p.0 > 0) {
+            let mut counts: Vec<(String, i64)> = Vec::new();
+            let mut used: Vec<usize> = Vec::new();
+            for id in &ids {
+                let Some(o) = objects.get(id) else { continue };
+                match counts.iter_mut().find(|c| c.0 == o.name) {
+                    Some(c) => c.1 += 1,
+                    None => counts.push((o.name.clone(), 1)),
+                }
+                let mine: &[usize] = if o.slots.is_empty() { &[1] } else { &o.slots };
+                used.extend(mine.iter().filter(|s| !used.contains(s)).copied().collect::<Vec<_>>());
+            }
+            if counts.is_empty() {
+                continue; // an empty plate is nothing to print
+            }
+            used.sort();
+            let fils: Vec<Json> = used.iter().filter_map(|n| slots.get(n - 1)).map(|(t, c)| Json::obj().with("type", t.as_str()).with("color", c.as_str())).collect();
+            plates.insert(
+                index,
+                Json::obj()
+                    .with("index", index)
+                    .with("name", name)
+                    .with("objects", Json::Arr(counts.into_iter().map(|(n, c)| Json::obj().with("name", n).with("count", c)).collect()))
+                    .with("filaments", Json::Arr(fils))
+                    .with("sliced", false),
+            );
+        }
+    }
+    let known = !plates.is_empty();
+
+    // and what slicing it said
+    if let Some(t) = text("Metadata/slice_info.config", 8 << 20) {
+        let mut index = 0i64;
+        let mut cur: Option<(Json, Vec<Json>)> = None;
+        let mut done: Vec<(i64, Json, Vec<Json>)> = Vec::new();
+        each_tag(&t, |tag, attrs| match tag {
+            "plate" => {
+                if let Some((j, f)) = cur.replace((Json::obj(), Vec::new())) {
+                    done.push((index, j, f));
+                }
+                index = 0;
+            }
+            "metadata" => {
+                if let Some((j, _)) = cur.as_mut() {
+                    let x = attr(attrs, "value").unwrap_or("");
+                    match attr(attrs, "key").unwrap_or("") {
+                        "index" => index = x.parse().unwrap_or(0),
+                        "prediction" => j.set("seconds", x.parse::<i64>().unwrap_or(0)),
+                        "weight" => j.set("grams", x.parse::<f64>().unwrap_or(0.0)),
+                        _ => {}
+                    }
+                }
+            }
+            "filament" => {
+                if let Some((_, f)) = cur.as_mut() {
+                    let g = attr(attrs, "used_g").and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+                    f.push(Json::obj().with("type", attr(attrs, "type").unwrap_or("")).with("color", attr(attrs, "color").unwrap_or("")).with("grams", (g * 10.0).round() / 10.0));
+                }
+            }
+            _ => {}
+        });
+        if let Some((j, f)) = cur {
+            done.push((index, j, f));
+        }
+        for (index, j, f) in done.into_iter().filter(|p| p.0 > 0) {
+            // listed there but not among the plates: deleted since it was sliced
+            if known && !plates.contains_key(&index) {
+                continue;
+            }
+            let pl = plates.entry(index).or_insert_with(|| Json::obj().with("index", index).with("name", "").with("objects", Json::Arr(vec![])));
+            for k in ["seconds", "grams"] {
+                if let Some(x) = j.get(k) {
+                    pl.set(k, x.clone());
+                }
+            }
+            if !f.is_empty() {
+                pl.set("filaments", Json::Arr(f));
+            }
+            pl.set("sliced", j.get("seconds").and_then(|x| x.as_i64()).unwrap_or(0) > 0 || j.get("grams").and_then(|x| x.as_f64()).unwrap_or(0.0) > 0.0);
+        }
+    }
+    if !plates.is_empty() {
+        out.set("plates", Json::Arr(plates.into_values().collect()));
+    }
+    Ok(out)
+}
+
 /// Print-relevant information found in a .3mf. Only reports what the file
 /// actually contains; fields that aren't there are left out.
 pub fn threemf_info(path: &Path) -> DbResult<Json> {

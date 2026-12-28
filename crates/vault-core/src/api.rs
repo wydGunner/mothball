@@ -5,7 +5,7 @@
 use crate::db::DbResult;
 use crate::json::Json;
 use crate::projects::NewProject;
-use crate::{backup, deploy, drive, deps, files, git, knowledge, printers, profiles, projects, search, snapshots, storage, symbols, tasks, timeline, versions, watch, time, Vault};
+use crate::{backup, deploy, drive, deps, files, git, knowledge, printers, prints, profiles, projects, search, snapshots, storage, symbols, tasks, timeline, versions, watch, time, Vault};
 use std::path::PathBuf;
 
 fn s(a: &Json, k: &str) -> DbResult<String> {
@@ -70,6 +70,11 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "deps.remove" => deps::remove(v, &s(a, "projectId")?, &s(a, "id")?),
         "deps.install" => deps::install(v, &s(a, "projectId")?, os(a, "id").as_deref()),
         "deps.restoreOriginal" => deps::restore_original(v, &s(a, "projectId")?, &s(a, "id")?),
+        "prints.list" => prints::list(v, &s(a, "projectId")?),
+        "prints.summaries" => prints::summaries(v),
+        "prints.picture" => prints::picture(v, &s(a, "fileId")?, a.get("plate").and_then(|x| x.as_i64()).unwrap_or(0)),
+        "prints.set" => prints::set(v, &s(a, "fileId")?, a.get("plate").and_then(|x| x.as_i64()).unwrap_or(0), a.get("patch").unwrap_or(&Json::obj())),
+        "prints.log" => prints::edit_log(v, &s(a, "projectId")?, a),
         "printers.list" => printers::list(v),
         "printers.raw" => printers::raw(v, &s(a, "id")?),
         "printers.found" => printers::found_json(v),

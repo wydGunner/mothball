@@ -992,11 +992,23 @@ await step('3D printing project details', async () => {
     // nothing filled in yet: one line instead of an empty section, with a link to the editor
     await page.locator('.ov2-empty').getByText('No print details yet.').waitFor();
     if (await page.locator('[data-panel=details]').count()) throw new Error('empty details section should be folded into one line');
+    // no .3mf here: the model file is what there is to print, drawn from its mesh
+    await page.locator('.ov2-card').filter({ hasText: 'Prints' }).getByText('0 of 1').waitFor();
+    await page.locator('.ov2-card').filter({ hasText: 'Prints' }).click();
+    const cat = page.locator('.plate').filter({ hasText: 'desk cat' });
+    await cat.locator('img').waitFor({ timeout: 30000 });
+    await page.getByRole('button', { name: 'Log a print' }).click();
+    await page.getByPlaceholder('What it was, settings, what went wrong').fill('Gray layer showed through');
+    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await page.locator('.log-row').filter({ hasText: 'Gray layer showed through' }).waitFor();
+    if (shots) await page.screenshot({ path: join(shots, 'x-prints-model.png') });
+    // saving the details form leaves the history alone
+    await page.getByRole('tab', { name: /Overview/ }).click();
     await page.locator('.ov2-empty').getByRole('link', { name: 'Add print details' }).click();
-    await page.getByPlaceholder('Notes (settings, what went wrong…)').fill('Gray layer showed through');
-    await page.getByRole('button', { name: 'Log', exact: true }).click();
+    await page.locator('.modal .field').filter({ hasText: 'Material' }).locator('input').fill('PLA');
     await page.locator('.modal').getByRole('button', { name: 'Save' }).click();
-    await page.getByText('Gray layer showed through').waitFor();
+    await page.locator('[data-panel=details]').getByText('PLA').waitFor();
+    if ((await api('projects.list')).data.find((x) => x.name === 'Desk Cat').module.printLog?.length !== 1) throw new Error('the details form changed the print history');
     if (shots) await page.screenshot({ path: join(shots, 'x-3d-overview.png') });
     // "What's inside": the legend opens the Files tab filtered to that kind
     await page.locator('[data-panel=inside] .ov2-leg').filter({ hasText: 'Meshes' }).click();
@@ -1797,14 +1809,119 @@ await step('Printers: add a printer, live status, prints logged to the matching 
 
   // both are in the project's print history and timeline
   await page.locator('.pcard').filter({ hasText: 'Desk Cat' }).click();
-  await page.getByText('2 succeeded').or(page.getByText('1 succeeded, 1 failed')).first().waitFor();
-  await page.getByText('Desk Cat on X2D · PLA Basic').first().waitFor();
-  await page.locator('[data-panel=details] .spool').filter({ hasText: 'PLA Basic' }).first().waitFor();
-  await page.getByText('Benchy on X2D (error 0300-4000)').first().waitFor();
+  await page.getByRole('tab', { name: 'Prints' }).click();
+  await page.getByText('2 printed, 1 failed or stopped').waitFor();
+  await page.locator('.log-row').filter({ hasText: 'desk cat on X2D · PLA Basic' }).locator('.spool').filter({ hasText: 'PLA Basic' }).waitFor();
+  await page.locator('.log-row').filter({ hasText: 'Benchy on X2D (error 0300-4000)' }).waitFor();
+  await page.getByText('All printed').waitFor(); // the model was checked off by the printer
   await page.getByRole('tab', { name: /Timeline/ }).click();
-  await page.getByText('Printed Desk Cat').first().waitFor();
+  await page.getByText('Printed desk cat').first().waitFor();
   await page.getByText('Print failed: Benchy').first().waitFor();
   await page.getByRole('tab', { name: /Overview/ }).click();
+});
+
+await step('Prints: plates from a .3mf, checked off by hand and by the printer', async () => {
+  const dir = join(tmp, 'Arcade Clock'); mkdirSync(dir);
+  // plate, parts, seconds, grams, filaments
+  const orange = '#FF6A13', black = '#1F1F1F', white = '#F2F2F2', blue = '#2850E0', gold = '#D9A21B';
+  const P = [
+    ['Case', ['Case front', 'Case back'], 15120, 212.4, [[black, 'PETG']]],
+    ['Buttons', ['Button', 'Button', 'Button', 'Joystick'], 3480, 24.6, [[orange, 'PLA']]],
+    ['Numbers 1 to 6', ['One', 'Two', 'Three', 'Four', 'Five', 'Six'], 5400, 31.2, [[white, 'PLA'], [blue, 'PLA']]],
+    ['Numbers 7 to 12', ['Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve'], 5520, 33.8, [[white, 'PLA'], [blue, 'PLA']]],
+    ['Coins', ['Coin', 'Coin', 'Coin', 'Coin'], 2460, 18.9, [[gold, 'PLA']]],
+    ['', ['Hour hand', 'Minute hand'], 1260, 6.1, [[orange, 'PLA']]],
+    ['Stand', ['Stand'], 0, 0, [[black, 'PETG']]],
+  ];
+  const art = await context.newPage(); await art.setViewportSize({ width: 384, height: 256 });
+  const shape = [
+    (c) => `<rect x="70" y="40" width="244" height="176" rx="22" fill="${c}" stroke="#666" stroke-width="3"/><circle cx="192" cy="128" r="62" fill="#111" stroke="#666" stroke-width="3"/>`,
+    (c) => `<circle cx="100" cy="140" r="34" fill="${c}"/><circle cx="180" cy="100" r="34" fill="${c}"/><circle cx="190" cy="184" r="34" fill="${c}"/><rect x="268" y="96" width="16" height="90" fill="${c}"/><circle cx="276" cy="84" r="28" fill="${c}"/>`,
+    (c, d) => `<g font-family="monospace" font-weight="700" font-size="82" fill="${c}" stroke="${d}" stroke-width="5"><text x="62" y="118">123</text><text x="62" y="214">456</text></g>`,
+    (c, d) => `<g font-family="monospace" font-weight="700" font-size="82" fill="${c}" stroke="${d}" stroke-width="5"><text x="62" y="118">789</text><text x="40" y="214">1012</text></g>`,
+    (c) => [[110, 90], [260, 80], [130, 186], [276, 180]].map(([x, y]) => `<circle cx="${x}" cy="${y}" r="40" fill="${c}"/><rect x="${x - 6}" y="${y - 20}" width="12" height="40" rx="4" fill="#0005"/>`).join(''),
+    (c) => `<rect x="80" y="84" width="224" height="18" rx="9" fill="${c}"/><rect x="80" y="150" width="150" height="22" rx="11" fill="${c}"/>`,
+    (c) => `<path d="M60 200 130 60H254L324 200Z" fill="${c}" stroke="#666" stroke-width="3"/>`,
+  ];
+  const files = [];
+  const ids = [...new Set(P.flatMap((x) => x[1]))];
+  const colors = [black, orange, white, blue, gold], types = ['PETG', 'PLA', 'PLA', 'PLA', 'PLA'];
+  let ms = '<?xml version="1.0" encoding="UTF-8"?>\n<config>\n', si = '<config>\n';
+  for (const [k, n] of ids.entries()) { const c = P.find((x) => x[1].includes(n))[4][0][0]; ms += `<object id="${k + 2}">\n<metadata key="name" value="${n}"/>\n<metadata key="extruder" value="${colors.indexOf(c) + 1}"/>\n</object>\n`; }
+  for (const [k, [name, objs, sec, g, fil]] of P.entries()) {
+    ms += `<plate>\n<metadata key="plater_id" value="${k + 1}"/>\n<metadata key="plater_name" value="${name}"/>\n${objs.map((o) => `<model_instance>\n<metadata key="object_id" value="${ids.indexOf(o) + 2}"/>\n</model_instance>`).join('\n')}\n</plate>\n`;
+    if (sec) si += `<plate>\n<metadata key="index" value="${k + 1}"/>\n<metadata key="prediction" value="${sec}"/>\n<metadata key="weight" value="${g}"/>\n${fil.map(([c, t], j) => `<filament id="${j + 1}" type="${t}" color="${c}" used_g="${(g / fil.length).toFixed(1)}"/>`).join('\n')}\n</plate>\n`;
+    await art.setContent(`<body style="margin:0;background:transparent"><svg width="384" height="256">${shape[k](fil[0][0], fil[1]?.[0])}</svg>`);
+    files.push([`Metadata/plate_${k + 1}.png`, await art.screenshot({ omitBackground: true })]);
+  }
+  await art.close();
+  files.push(['Metadata/model_settings.config', Buffer.from(ms + '</config>')], ['Metadata/slice_info.config', Buffer.from(si + '</config>')],
+    ['Metadata/project_settings.config', Buffer.from(JSON.stringify({ printer_model: 'Bambu Lab X2D', nozzle_diameter: ['0.4'], layer_height: '0.2', filament_type: types, filament_colour: colors }))]);
+  const crcT = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  const crc = (b) => { let c = 0xffffffff; for (const x of b) c = crcT[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const zip = (list) => {
+    const out = [], dirs = []; let at = 0;
+    for (const [n, d] of list) {
+      const name = Buffer.from(n), h = Buffer.alloc(30), c = Buffer.alloc(46);
+      h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(20, 4); h.writeUInt32LE(crc(d), 14); h.writeUInt32LE(d.length, 18); h.writeUInt32LE(d.length, 22); h.writeUInt16LE(name.length, 26);
+      c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6); c.writeUInt32LE(crc(d), 16); c.writeUInt32LE(d.length, 20); c.writeUInt32LE(d.length, 24); c.writeUInt16LE(name.length, 28); c.writeUInt32LE(at, 42);
+      out.push(h, name, d); dirs.push(c, name); at += 30 + name.length + d.length;
+    }
+    const cd = Buffer.concat(dirs), e = Buffer.alloc(22);
+    e.writeUInt32LE(0x06054b50, 0); e.writeUInt16LE(list.length, 8); e.writeUInt16LE(list.length, 10); e.writeUInt32LE(cd.length, 12); e.writeUInt32LE(at, 16);
+    return Buffer.concat([...out, cd, e]);
+  };
+  writeFileSync(join(dir, 'Arcade Clock.3mf'), zip(files));
+  const made = await api('projects.create', { name: 'Arcade Clock', category: '3d-printing', linkPath: dir });
+  if (!made.ok) throw new Error(made.error);
+  await api('files.scan', { projectId: made.data.id });
+  fakePrinter.report({ gcode_state: 'IDLE', subtask_name: '', print_error: 0, ...ams(74, 5, '255') });
+  await page.getByRole('button', { name: 'Dashboard' }).click();
+  await page.reload();
+  const card = page.locator('.pcard').filter({ hasText: 'Arcade Clock' });
+  await card.getByText('0 of 7 printed').waitFor();
+  await card.click();
+  await page.getByRole('tab', { name: 'Prints' }).click();
+  await page.getByText('9h 14m of printing left').waitFor();
+  await page.getByText('1 plate not sliced yet').waitFor();
+  const plate = (t) => page.locator('.plate').filter({ hasText: t });
+  await plate('Coins').getByText('4× Coin').waitFor();
+  await plate('Plate 6').getByText('Hour hand, Minute hand').waitFor(); // unnamed: its number
+  await plate('Buttons').getByText('Filament loaded on X2D').waitFor({ timeout: 15000 });
+  await page.locator('.prints-need .spool').filter({ hasText: 'PETG' }).getByText('may run out').waitFor(); // 212 g needed, 50 g left
+  // by hand
+  await plate('Coins').getByRole('button', { name: 'Mark printed' }).click();
+  await page.getByText('1 of 7 printed').waitFor();
+  await plate('Buttons').getByRole('button', { name: 'More for Buttons' }).click();
+  await page.locator('.ctx button').filter({ hasText: 'Print one more (2 in total)' }).click();
+  await plate('Buttons').getByText('0 of 2').waitFor();
+  await plate('Stand').click({ button: 'right' });
+  await page.locator('.ctx button').filter({ hasText: 'Leave this one out' }).click();
+  await page.getByRole('button', { name: /Left out 1/ }).waitFor();
+  // by the printer: a named plate, called "<project>_<plate name>" by Bambu Studio
+  const t0 = Math.floor(Date.now() / 1000) - 2400;
+  fakePrinter.report(job({ gcode_state: 'RUNNING', subtask_name: 'Arcade Clock_Buttons', gcode_file: '/data/Metadata/plate_2.gcode', mc_percent: 1, mc_remaining_time: 57, gcode_start_time: String(t0), ...ams(74, 5, '0') }));
+  await page.waitForTimeout(1500);
+  fakePrinter.report({ mc_percent: 62, mc_remaining_time: 22 });
+  await page.locator('.plate.live').filter({ hasText: 'Buttons' }).getByText('62% · 22m left').waitFor({ timeout: 15000 });
+  if (shots) { await page.waitForTimeout(600); await page.screenshot({ path: join(shots, 'x-prints.png'), fullPage: false }); }
+  fakePrinter.report({ gcode_state: 'FINISH', mc_percent: 100, mc_remaining_time: 0, ...ams(71, 5, '255') });
+  await plate('Buttons').getByText('1 of 2').waitFor({ timeout: 15000 });
+  await page.getByText('2 of 7 printed').waitFor();
+  await page.locator('.plate.live').waitFor({ state: 'detached' });
+  await page.locator('.log-row').filter({ hasText: 'Arcade Clock: Buttons on X2D' }).waitFor();
+  // sorted by filament, plates with the same one sit together
+  await page.getByRole('button', { name: /Sort by/ }).click();
+  await page.locator('.dd-item').filter({ hasText: 'Filament (fewest swaps)' }).click();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: /^Printed 1/ }).click();
+  await plate('Coins').getByText(/Printed/).first().waitFor();
+  if (shots) await page.locator('.prints').screenshot({ path: join(shots, 'x-prints-all.png') });
+  await page.getByRole('tab', { name: /Overview/ }).click();
+  await page.locator('.ov2-card').filter({ hasText: 'Prints' }).getByText('2 of 7').waitFor();
+  await api('projects.remove', { id: made.data.id });
+  await page.getByRole('button', { name: 'Dashboard' }).click();
+  await page.reload();
 });
 
 await step('Project tabs: several projects open, each keeps its place', async () => {
