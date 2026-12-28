@@ -222,6 +222,9 @@ function BackupCard({ nav, dataDir }: { nav: Nav; dataDir?: string }) {
   );
 }
 
+/** What a finished scheduled backup couldn't include: "OMEN (project folder not reachable)". */
+export const missedText = (r: any): string => (r?.incomplete || []).map((x: any) => `${x.project} (${x.count > 1 ? `${x.count} files, ` : ''}${x.reason})`).join(', ');
+
 function ScheduleCard() {
   const sched = useLoad(() => call<any>('backup.schedule'), []);
   const [s, setS] = useState<any>(null);
@@ -233,7 +236,7 @@ function ScheduleCard() {
   const save = async (patch: any) => {
     const next = { ...s, ...patch };
     if (patch.keep > 0 && patch.keep !== s.keep && !(await confirm({ title: `Keep only the newest ${patch.keep} scheduled backups?`, confirm: 'Turn on cleanup', danger: true,
-      body: <>After each scheduled backup, older <b>scheduled</b> backups in <span className="mono">{next.dest || 'the backup folder'}</span> beyond the newest {patch.keep} are deleted. Backups you made with “Create backup now” are never deleted.</> }))) return;
+      body: <>After each scheduled backup, older <b>scheduled</b> backups in <span className="mono">{next.dest || 'the backup folder'}</span> beyond the newest {patch.keep} are deleted. The last one that has a project’s files is always kept, even if it’s older. Backups you made with “Create backup now” are never deleted.</> }))) return;
     const prev = s;
     setS(next); // optimistic, so toggles respond immediately
     const r = await act(() => call('backup.setSchedule', { schedule: next }));
@@ -241,7 +244,7 @@ function ScheduleCard() {
   };
   const runNow = async () => {
     const r: any = await act(() => call('backup.runDue', { force: true }));
-    if (r?.result?.ok) toast(`Scheduled backup written: ${r.result.path}`, 'success'); else if (r) toast(`Scheduled backup failed: ${r.result?.error}`, 'error');
+    if (r?.result?.ok) { const missed = missedText(r.result); toast(`Scheduled backup written: ${r.result.path}${missed ? `. Not fully copied: ${missed}` : ''}`, missed ? 'error' : 'success'); } else if (r) toast(`Scheduled backup failed: ${r.result?.error}`, 'error');
     try { setS(await call<any>('backup.schedule')); } catch { /* keep what's shown */ }
   };
   const every = s.everyDays >= 1 ? `${s.everyDays}` : 'h';
@@ -266,8 +269,9 @@ function ScheduleCard() {
       <div className="row">
         <button className="btn primary" onClick={() => save({ dest: s.dest, everyDays: s.everyDays, keep: s.keep, includeFiles: s.includeFiles, zip: s.zip })}>Save schedule</button>
         <button className="btn" disabled={!s.dest} onClick={runNow} title="Make a scheduled backup right away (counts toward Keep)">Run now</button>
-        <span className="small dim right">{s.lastRun ? <>Last run {dateTime(s.lastRun)}: {s.lastResult?.ok ? (s.lastResult.status === 'incomplete' ? <span style={{ color: 'var(--bad)' }} title={(s.lastResult.skipped || []).map((x: any) => `${x.project}/${x.path}: ${x.reason}`).join('\n')}>incomplete, {s.lastResult.skippedCount} skipped</span> : 'OK') : <span style={{ color: 'var(--bad)' }}>failed: {s.lastResult?.error}</span>}</> : 'Never run'}{s.enabled && s.nextRun ? ` · next ${dateTime(s.nextRun)}` : ''}</span>
+        <span className="small dim right">{s.lastRun ? <>Last run {dateTime(s.lastRun)}: {s.lastResult?.ok ? (s.lastResult.status === 'incomplete' ? <span style={{ color: 'var(--bad)' }} title={(s.lastResult.skipped || []).map((x: any) => `${x.project}/${x.path}: ${x.reason}`).join('\n')}>incomplete</span> : 'OK') : <span style={{ color: 'var(--bad)' }}>failed: {s.lastResult?.error}</span>}</> : 'Never run'}{s.enabled && s.nextRun ? ` · next ${dateTime(s.nextRun)}` : ''}</span>
       </div>
+      {s.lastResult?.ok && s.lastResult.incomplete?.length > 0 && <div className="alert warn small" style={{ marginTop: 10 }}><LuTriangleAlert /><div>The last backup couldn’t copy everything: {missedText(s.lastResult)}. Reconnect the drive or close programs using the files, then choose Run now.{s.lastResult.keptForFiles > 0 && <> {s.lastResult.keptForFiles === 1 ? 'An older backup is' : `${s.lastResult.keptForFiles} older backups are`} kept past your limit because of the project files in {s.lastResult.keptForFiles === 1 ? 'it' : 'them'}.</>}</div></div>}
     </div>
   );
 }

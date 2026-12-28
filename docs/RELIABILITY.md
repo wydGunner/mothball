@@ -204,7 +204,25 @@ deny access; the real `chmod` test covers the genuine path on CI.
 * **Two extra backups at most** may be kept beyond the setting. If the drive
   is nearly full, the space check reports it instead of deleting a protected
   backup.
-* **`npm ci` needs a lockfile.** The repository has no `package-lock.json`, so
-  UI dependency versions aren't pinned (noted for Phase 6).
 * Verification and restore safety (damaged objects, checking before restore,
   free space before restore) are Phase 2.
+
+### Follow-up (Dec 27, 2026), after 0.16.0
+
+Found by reviewing the scheduled backups again:
+
+| Issue | Root cause | Now |
+|---|---|---|
+| With one project always offline, no scheduled backup is ever complete, so nothing was protected and the other projects' last good copies could still be pruned | Protection was for the newest backup that is complete for *every* project | Also keeps, for each project, the newest backup with any of its files and the newest with all of them |
+| After the rename to Mothball, new scheduled backups could be pruned before older `ProjectVault-…` ones | Backups were ordered by name | Ordered by the date in the manifest; the backup just made is never pruned |
+| A scheduled backup that missed files still showed "Scheduled backup saved" while the app was in use | Only Settings showed it | The message and Settings name each project and the reason |
+
+Tests: `cleanup_keeps_the_last_backup_of_an_unreachable_project`,
+`cleanup_keeps_the_last_complete_backup_when_newer_ones_miss_files`,
+`one_project_always_offline_doesnt_leave_the_others_unprotected`,
+`cleanup_goes_by_age_not_by_name`,
+`files_over_the_size_limit_dont_make_a_backup_incomplete`, and an unreachable
+project in the "Scheduled backups" UI step.
+
+Dependencies are now locked (npm and Cargo), and CI compiles the desktop app on
+Windows on every push.

@@ -24,7 +24,7 @@ jobs:
             crates/vault-stress
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - run: npm install
+      - run: npm ci
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -43,6 +43,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cargo build --release --manifest-path crates/vault-stress/Cargo.toml
+          cargo build --locked --release --manifest-path crates/vault-stress/Cargo.toml
           $v = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
           gh release upload "v$v" crates/vault-stress/target/release/vault-stress.exe --clobber
