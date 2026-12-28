@@ -41,7 +41,7 @@ pub type With<'a> = &'a dyn Fn(&mut dyn FnMut(&Vault));
 /// Progress: what is happening, items done, items total, bytes copied.
 pub type Progress<'a> = &'a dyn Fn(&str, i64, i64, i64);
 
-fn with<T>(w: With, f: impl FnOnce(&Vault) -> DbResult<T>) -> DbResult<T> {
+pub(crate) fn with<T>(w: With, f: impl FnOnce(&Vault) -> DbResult<T>) -> DbResult<T> {
     let mut f = Some(f);
     let mut out = None;
     w(&mut |v| {
@@ -1856,10 +1856,7 @@ pub fn run_job(w: With, job: &Job, progress: Progress) -> Json {
             let ids = with(w, |v| Ok(v.db.query("SELECT id FROM projects", p![])?.iter().map(|r| r.s("id")).collect::<Vec<_>>())).unwrap_or_default();
             for (i, id) in ids.iter().enumerate() {
                 progress("Looking for changes", i as i64, ids.len() as i64, 0);
-                let _ = with(w, |v| {
-                    crate::files::refresh(v, id);
-                    Ok(())
-                });
+                crate::files::refresh(w, id);
             }
             backup(w, progress)
         }

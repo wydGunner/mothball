@@ -77,6 +77,57 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+/// SHA-256 with the x86 SHA extensions.
+#[cfg(target_arch = "x86_64")]
+mod sha_ni {
+    use super::K;
+    use std::arch::x86_64::*;
+
+    pub fn available() -> bool {
+        // the results are cached by the standard library
+        is_x86_feature_detected!("sha") && is_x86_feature_detected!("sse4.1") && is_x86_feature_detected!("ssse3")
+    }
+
+    /// `data` is whole 64-byte blocks (a remainder is ignored).
+    ///
+    /// # Safety
+    /// Only call when [`available`] is true.
+    #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+    pub unsafe fn compress(h: &mut [u32; 8], data: &[u8]) {
+        unsafe {
+            let big_endian = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
+            // the instructions want the state as ABEF and CDGH
+            let dcba = _mm_shuffle_epi32(_mm_loadu_si128(h.as_ptr().cast()), 0xB1);
+            let hgfe = _mm_shuffle_epi32(_mm_loadu_si128(h.as_ptr().add(4).cast()), 0x1B);
+            let mut abef = _mm_alignr_epi8(dcba, hgfe, 8);
+            let mut cdgh = _mm_blend_epi16(hgfe, dcba, 0xF0);
+            for blk in data.chunks_exact(64) {
+                let (abef0, cdgh0) = (abef, cdgh);
+                let p = blk.as_ptr();
+                let mut w = [_mm_setzero_si128(); 4];
+                for (i, x) in w.iter_mut().enumerate() {
+                    *x = _mm_shuffle_epi8(_mm_loadu_si128(p.add(16 * i).cast()), big_endian);
+                }
+                for i in 0..16 {
+                    if i >= 4 {
+                        let (a, b, c, d) = (w[i % 4], w[(i + 1) % 4], w[(i + 2) % 4], w[(i + 3) % 4]);
+                        w[i % 4] = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(a, b), _mm_alignr_epi8(d, c, 4)), d);
+                    }
+                    let k = _mm_add_epi32(w[i % 4], _mm_loadu_si128(K.as_ptr().add(4 * i).cast()));
+                    cdgh = _mm_sha256rnds2_epu32(cdgh, abef, k);
+                    abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(k, 0x0E));
+                }
+                abef = _mm_add_epi32(abef, abef0);
+                cdgh = _mm_add_epi32(cdgh, cdgh0);
+            }
+            let feba = _mm_shuffle_epi32(abef, 0x1B);
+            let dchg = _mm_shuffle_epi32(cdgh, 0xB1);
+            _mm_storeu_si128(h.as_mut_ptr().cast(), _mm_blend_epi16(feba, dchg, 0xF0));
+            _mm_storeu_si128(h.as_mut_ptr().add(4).cast(), _mm_alignr_epi8(dchg, feba, 8));
+        }
+    }
+}
+
 pub struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],
@@ -100,6 +151,21 @@ impl Sha256 {
             buf: [0; 64],
             len: 0,
             total: 0,
+        }
+    }
+    /// Processes whole blocks, with the processor's SHA instructions if it has
+    /// them (nearly every PC since about 2017-2019; several times faster).
+    fn blocks(&mut self, data: &[u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if sha_ni::available() {
+            // SAFETY: just checked that this processor has the instructions
+            return unsafe { sha_ni::compress(&mut self.h, data) };
+        }
+        self.blocks_portable(data);
+    }
+    fn blocks_portable(&mut self, data: &[u8]) {
+        for b in data.chunks_exact(64) {
+            self.block(b.try_into().unwrap());
         }
     }
     fn block(&mut self, blk: &[u8; 64]) {
@@ -142,15 +208,14 @@ impl Sha256 {
             data = &data[n..];
             if self.len == 64 {
                 let b = self.buf;
-                self.block(&b);
+                self.blocks(&b);
                 self.len = 0;
             }
         }
-        while data.len() >= 64 {
-            let mut b = [0u8; 64];
-            b.copy_from_slice(&data[..64]);
-            self.block(&b);
-            data = &data[64..];
+        let whole = data.len() / 64 * 64;
+        if whole > 0 {
+            self.blocks(&data[..whole]);
+            data = &data[whole..];
         }
         if !data.is_empty() {
             self.buf[..data.len()].copy_from_slice(data);
@@ -424,5 +489,31 @@ mod tests {
         assert_eq!(slugify("OMEN v2!"), "omen-v2");
         assert_eq!(extension_of("a.Tar.GZ"), "gz");
         assert_eq!(extension_of(".gitignore"), "");
+    }
+
+    /// The fast and the portable SHA-256 agree, at every length around the
+    /// block boundaries, on big data, and however the data is cut up.
+    #[test]
+    fn sha256_fast_and_portable_agree() {
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        for blocks in [1usize, 2, 3, 63, 4000] {
+            let (mut a, mut b) = (Sha256::new(), Sha256::new());
+            a.blocks(&data[..blocks * 64]);
+            b.blocks_portable(&data[..blocks * 64]);
+            assert_eq!(a.h, b.h, "{blocks} blocks");
+        }
+        for len in (0..200).chain([4095, 4096, 4097, 300_000]) {
+            let whole = sha256_bytes(&data[..len]);
+            for step in [1usize, 7, 64, 65, 1000] {
+                if len > 5000 && step < 64 {
+                    continue;
+                }
+                let mut h = Sha256::new();
+                data[..len].chunks(step).for_each(|c| h.update(c));
+                assert_eq!(h.hex(), whole, "len {len} step {step}");
+            }
+        }
+        // a million "a"s (FIPS 180 test vector)
+        assert_eq!(sha256_bytes(&vec![b'a'; 1_000_000]), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     }
 }

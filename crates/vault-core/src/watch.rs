@@ -189,11 +189,16 @@ pub fn scan_changed(v: &Vault, project_id: &str) -> bool {
 
 /// (whether anything changed, whether everything could be read)
 fn scan_reported(v: &Vault, project_id: &str) -> (bool, bool) {
-    match files::scan(v, project_id) {
+    scan_reported_shared(&|f| f(v), project_id)
+}
+
+/// The same without holding the vault while files are read.
+fn scan_reported_shared(w: crate::drive::With, project_id: &str) -> (bool, bool) {
+    match files::scan_shared(w, project_id, false) {
         Ok(r) => {
             let changed = r.changes() > 0;
             if changed {
-                let _ = bump(v);
+                let _ = crate::drive::with(w, bump);
             }
             (changed, r.errors.is_empty())
         }
@@ -244,14 +249,11 @@ where
         eprintln!("[watch] {} targets, {} changed, {:?}", targets.len(), changed.len(), t0.elapsed());
     }
     for id in changed {
-        let mut all_read = true;
-        with(&mut |v: &Vault| {
-            let t = std::time::Instant::now();
-            all_read = scan_reported(v, &id).1;
-            if dbg {
-                eprintln!("[watch] scanned {id} in {:?}", t.elapsed());
-            }
-        });
+        let t = std::time::Instant::now();
+        let all_read = scan_reported_shared(&with, &id).1;
+        if dbg {
+            eprintln!("[watch] scanned {id} in {:?}", t.elapsed());
+        }
         w.scanned(&id, all_read);
     }
     // pick up a changed interval right away

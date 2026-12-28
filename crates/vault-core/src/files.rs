@@ -19,6 +19,7 @@
 //! If the project folder itself is unreachable (unplugged drive), the scan
 //! aborts without marking anything missing.
 
+use crate::drive::{with, With};
 use crate::db::{DbResult, Row};
 use crate::json::Json;
 use crate::util::{extension_of, new_id, now_ms, rel_path, safe_join, sha256_file, system_time_ms, unique_dest};
@@ -360,25 +361,119 @@ pub fn scan(v: &Vault, project_id: &str) -> DbResult<ScanReport> {
     scan_opts(v, project_id, false)
 }
 
-/// Brings every reachable project's file list up to date (before a backup, so
-/// files added a moment ago are in it). A project that can't be scanned is
-/// left as it is: the backup says so itself.
-pub fn refresh_all(v: &Vault) -> DbResult<()> {
-    for r in v.db.query("SELECT id FROM projects", p![])? {
-        refresh(v, &r.s("id"));
+/// Brings a project's file list up to date (before a backup, so files added a
+/// moment ago are in it). A project that can't be scanned is left as it is: the
+/// backup says so itself.
+pub fn refresh(w: With, project_id: &str) {
+    if scan_shared(w, project_id, false).is_ok_and(|r| r.changes() > 0) {
+        let _ = with(w, crate::watch::bump);
     }
+}
+pub fn refresh_all(w: With) -> DbResult<()> {
+    let ids: Vec<String> = with(w, |v| Ok(v.db.query("SELECT id FROM projects", p![])?.iter().map(|r| r.s("id")).collect()))?;
+    ids.iter().for_each(|id| refresh(w, id));
     Ok(())
 }
-pub fn refresh(v: &Vault, project_id: &str) {
-    if scan(v, project_id).is_ok_and(|r| r.changes() > 0) {
-        let _ = crate::watch::bump(v);
+
+/// Content read ahead of a scan: size and modified time of the file when it was
+/// read, when that was, and its SHA-256.
+struct ReadAhead {
+    size: i64,
+    mtime: i64,
+    at: i64,
+    sha: String,
+}
+type KnownContent = HashMap<String, ReadAhead>;
+
+/// Unchanged (same size and modified time): no read, keeps rescans of big trees
+/// cheap. But only trust that when the file was last modified well before it was
+/// last read: a same-size edit in the same timestamp tick as that read would
+/// otherwise go unnoticed forever (Git's "racy timestamp" problem). 2 s also
+/// covers FAT/exFAT drives, which store times in 2 s steps.
+fn settled(mtime: i64, last_read: i64) -> bool {
+    mtime < last_read - 2000
+}
+
+/// [`scan_opts`] for hosts that share the vault between threads: files are read
+/// *without* holding it, so the app stays usable however big the project is.
+/// The vault is only held to look up what's known and to record the result,
+/// and what was read is only used for files that haven't changed since.
+pub fn scan_shared(w: With, project_id: &str, deep: bool) -> DbResult<ScanReport> {
+    let plan = with(w, |v| {
+        if crate::timetravel::active(v, project_id) {
+            return Ok(None);
+        }
+        let pr = v.db.one("SELECT root_path, ignore_globs FROM projects WHERE id=?", p![project_id])?.ok_or("Project not found")?;
+        let known: HashMap<String, (i64, i64, i64, bool)> = v
+            .db
+            .query("SELECT rel_path, size, mtime, last_seen, state, sha256 IS NOT NULL AS has FROM files WHERE project_id=?", p![project_id])?
+            .iter()
+            .map(|r| (r.s("rel_path"), (r.i("size"), r.i("mtime"), r.i("last_seen"), r.b("has") && r.s("state") == "present")))
+            .collect();
+        Ok(Some((PathBuf::from(pr.s("root_path")), Ignore::parse(&pr.s("ignore_globs")), known)))
+    })?;
+    let mut read: KnownContent = HashMap::new();
+    let none = KnownContent::new();
+    let mut from = String::new();
+    if let Some((root, ig, known)) = plan {
+        from = root.to_string_lossy().to_string();
+        let _p = crate::progress::begin_background(if deep { "Reading every file" } else { "Reading changed files" }, 0);
+        let seen = walk(&root, &ig);
+        let todo: Vec<(&String, &Seen)> = seen
+            .files
+            .iter()
+            .filter(|(rel, s)| {
+                let same = known.get(*rel).is_some_and(|k| k.3 && k.0 == s.size && k.1 == s.mtime && settled(s.mtime, k.2));
+                !s.cloud_only && (deep || !same)
+            })
+            .collect();
+        crate::progress::set_total(todo.len() as i64);
+        for (rel, s) in todo {
+            crate::progress::tick();
+            let at = now_ms();
+            // one that can't be read is tried again, and reported, by the scan
+            if let Some(sha) = safe_join(&root, rel).ok().and_then(|p| read_hash(&p).ok()) {
+                read.insert(rel.clone(), ReadAhead { size: s.size, mtime: s.mtime, at, sha });
+            }
+        }
     }
+    let mut rep = with(w, |v| {
+        // re-linked to another folder meanwhile: what was read isn't about it
+        let same_folder = v.db.one("SELECT root_path FROM projects WHERE id=?", p![project_id])?.is_some_and(|r| r.s("root_path") == from);
+        scan_with(v, project_id, deep, if same_folder { &read } else { &none }, false)
+    })?;
+    drop(read);
+    // versions of new and changed files, a little at a time
+    let mut errs: std::collections::BTreeSet<String> = Default::default();
+    loop {
+        match with(w, |v| crate::versions::capture(v, project_id, Some(std::time::Duration::from_millis(200)))) {
+            Ok((n, e, more)) => {
+                rep.versioned += n;
+                errs.extend(e);
+                if !more || n == 0 {
+                    break;
+                }
+            }
+            Err(e) => {
+                errs.insert(format!("Saving versions failed: {e}"));
+                break;
+            }
+        }
+        // let anything that's waiting for the vault go first
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    rep.errors.extend(errs);
+    Ok(rep)
 }
 
 /// `deep` reads every file instead of trusting an unchanged size and modified
 /// time. Finds edits by tools that put the old date back, and files damaged
 /// on disk. Slow for big projects.
 pub fn scan_opts(v: &Vault, project_id: &str, deep: bool) -> DbResult<ScanReport> {
+    scan_with(v, project_id, deep, &KnownContent::new(), true)
+}
+
+fn scan_with(v: &Vault, project_id: &str, deep: bool, read: &KnownContent, save_versions: bool) -> DbResult<ScanReport> {
     // viewing the past: the folder holds old files on purpose; record nothing
     if crate::timetravel::active(v, project_id) {
         return Ok(ScanReport::default());
@@ -415,6 +510,13 @@ pub fn scan_opts(v: &Vault, project_id: &str, deep: bool) -> DbResult<ScanReport
         if w.files.get(rel).map(|s| s.cloud_only).unwrap_or(false) {
             return None;
         }
+        // read ahead, and not touched since
+        if let (Some(k), Some(s)) = (read.get(rel), w.files.get(rel)) {
+            if k.size == s.size && k.mtime == s.mtime && settled(k.mtime, k.at) {
+                rep.hashed += 1;
+                return Some(k.sha.clone());
+            }
+        }
         let ap = safe_join(&root, rel).ok()?;
         match read_hash(&ap) {
             Ok(h) => {
@@ -428,6 +530,8 @@ pub fn scan_opts(v: &Vault, project_id: &str, deep: bool) -> DbResult<ScanReport
         }
     };
 
+    // known files whose content could be read for the first time
+    let mut first_read: Vec<String> = Vec::new();
     // What this scan changed, for the timeline entry's "what changed" list.
     let mut changes: Vec<Json> = Vec::new();
     let change = |kind: &str, fid: &str, path: &str| Json::obj().with("change", kind).with("fileId", fid).with("path", path);
@@ -440,13 +544,7 @@ pub fn scan_opts(v: &Vault, project_id: &str, deep: bool) -> DbResult<ScanReport
             let Some(r) = by_path.get(rel) else { continue };
             let fid = r.s("id");
             let was_missing = r.s("state") != "present"; // missing, or deleted earlier and now back
-            // Unchanged (same size and modified time): no read, keeps rescans of big
-            // trees cheap. But only trust that when the file was last modified
-            // well before we last read it: a same-size edit in the same timestamp
-            // tick as that read would otherwise go unnoticed forever (Git's
-            // "racy timestamp" problem). last_seen is when we last read it; 2 s
-            // also covers FAT/exFAT drives, which store times in 2 s steps.
-            let settled = seen.mtime < r.i("last_seen") - 2000;
+            let settled = settled(seen.mtime, r.i("last_seen"));
             let same_stamp = !was_missing && r.i("size") == seen.size && r.i("mtime") == seen.mtime && r.os("sha256").is_some();
             if same_stamp && settled && !deep {
                 continue;
@@ -467,6 +565,12 @@ pub fn scan_opts(v: &Vault, project_id: &str, deep: bool) -> DbResult<ScanReport
             // the first time its content could be read isn't a change to it
             let content_changed = h.is_some() && r.os("sha256").is_some() && h != r.os("sha256");
             let silent = content_changed && same_stamp && settled;
+            if deep && same_stamp && settled && !content_changed {
+                continue; // read, and exactly as recorded: nothing to write
+            }
+            if r.os("sha256").is_none() && h.is_some() {
+                first_read.push(fid.clone());
+            }
             db.exec(
                 "UPDATE files SET size=?, mtime=?, sha256=COALESCE(?, sha256), state='present', last_seen=?,
                    last_changed=CASE WHEN ? THEN ? ELSE last_changed END,
@@ -652,23 +756,27 @@ pub fn scan_opts(v: &Vault, project_id: &str, deep: bool) -> DbResult<ScanReport
     // index text for new/changed rows (outside the scan tx keeps it short)
     let touched = v.db.query(
         "SELECT id FROM files WHERE project_id=? AND first_seen=?
-         UNION SELECT id FROM files WHERE project_id=? AND last_seen=?
          UNION SELECT file_id FROM file_events WHERE project_id=? AND at>=?",
-        p![project_id, now, project_id, now, project_id, now],
+        p![project_id, now, project_id, now],
     )?;
     v.db.tx(|_| {
         for r in &touched {
             search::index_file(v, &r.s("id"))?;
         }
+        for id in &first_read {
+            search::index_file(v, id)?;
+        }
         Ok(())
     })?;
     // keep versions of eligible files (see versions.rs); failures are reported, not fatal
-    match crate::versions::capture(v, project_id) {
-        Ok((n, errs)) => {
-            rep.versioned = n;
-            rep.errors.extend(errs);
+    if save_versions {
+        match crate::versions::capture(v, project_id, None) {
+            Ok((n, errs, _)) => {
+                rep.versioned = n;
+                rep.errors.extend(errs);
+            }
+            Err(e) => rep.errors.push(format!("Saving versions failed: {e}")),
         }
-        Err(e) => rep.errors.push(format!("Saving versions failed: {e}")),
     }
     if rep.dropped_ignored > 0 {
         crate::versions::gc(v)?;
@@ -2812,6 +2920,77 @@ mod zip_import_tests {
 #[cfg(test)]
 mod detection_tests {
     use super::*;
+
+    /// Runs `w` like the app does: one vault, shared behind a lock.
+    fn shared<T>(v: Vault, f: impl FnOnce(With, &std::sync::Mutex<Vault>) -> T) -> (Vault, T) {
+        let m = std::sync::Mutex::new(v);
+        let t = f(&|g: &mut dyn FnMut(&Vault)| g(&m.lock().unwrap()), &m);
+        (m.into_inner().unwrap(), t)
+    }
+
+    /// Reading happens without the vault, and gives what a plain scan gives.
+    #[test]
+    fn a_shared_scan_reads_without_holding_the_vault() {
+        let (_t, v, d, pid) = proj(&[("a.txt", "one"), ("b.txt", "bbb"), ("c.txt", "c")]);
+        std::fs::write(d.join("a.txt"), "two!").unwrap();
+        aged(&d.join("a.txt"), 30);
+        std::fs::write(d.join("new.txt"), "new").unwrap();
+        std::fs::remove_file(d.join("c.txt")).unwrap();
+        let (v, r) = shared(v, |w, _| scan_shared(w, &pid, false).unwrap());
+        assert_eq!((r.added, r.modified, r.missing, r.errors.len()), (1, 1, 1, 0));
+        assert!(r.versioned >= 2, "versions are saved too");
+        let sha = |rel: &str| v.db.one("SELECT sha256 FROM files WHERE rel_path=?", p![rel]).unwrap().unwrap().s("sha256");
+        assert_eq!((sha("a.txt"), sha("new.txt")), (crate::util::sha256_bytes(b"two!"), crate::util::sha256_bytes(b"new")));
+        assert_eq!(scan(&v, &pid).unwrap().changes(), 0, "nothing left for a plain scan");
+        // a full check, with someone else getting the vault while files are read
+        for i in 0..40 {
+            let p = d.join(format!("big{i}.bin"));
+            std::fs::write(&p, vec![i as u8; 4 << 20]).unwrap();
+            aged(&p, 60);
+        }
+        scan(&v, &pid).unwrap();
+        let (_, turns) = shared(v, |w, m| {
+            let done = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let (done_r, m2) = (&done, m);
+                let other = s.spawn(move || {
+                    let mut n = 0;
+                    while !done_r.load(std::sync::atomic::Ordering::Relaxed) {
+                        drop(m2.lock().unwrap());
+                        n += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    n
+                });
+                let r = scan_shared(w, &pid, true).unwrap();
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!((r.hashed, r.modified), (43, 0));
+                other.join().unwrap()
+            })
+        });
+        assert!(turns > 5, "others got the vault while files were read: {turns} times");
+    }
+
+    /// A file saved between being read and being recorded: what was read is
+    /// out of date and must not be used.
+    #[test]
+    fn content_read_ahead_is_dropped_if_the_file_changed_since() {
+        let (_t, v, d, pid) = proj(&[("a.txt", "one")]);
+        let f = d.join("a.txt");
+        std::fs::write(&f, "two").unwrap();
+        aged(&f, 30);
+        let turn = std::cell::Cell::new(0);
+        let w = |g: &mut dyn FnMut(&Vault)| {
+            turn.set(turn.get() + 1);
+            if turn.get() == 2 {
+                std::fs::write(&f, "six").unwrap(); // after reading, before recording
+                aged(&f, 10);
+            }
+            g(&v)
+        };
+        scan_shared(&w, &pid, false).unwrap();
+        assert_eq!(v.db.one("SELECT sha256 FROM files", p![]).unwrap().unwrap().s("sha256"), crate::util::sha256_bytes(b"six"));
+    }
 
     fn proj(files: &[(&str, &str)]) -> (crate::testutil::TempDir, Vault, PathBuf, String) {
         let (t, v) = crate::testutil::vault();

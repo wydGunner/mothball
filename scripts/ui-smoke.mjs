@@ -1465,6 +1465,26 @@ await step('Tabs "+": open another project in a tab; header folds; path menu', a
   if (shots) await page.screenshot({ path: join(shots, 'x-path-menu.png') });
   await page.locator('.pathmenu:visible .dd-item').filter({ hasText: 'Check every file' }).click();
   await page.getByText(/Read all \d+ files: nothing unexpected/).waitFor({ timeout: 30000 });
+  {
+    // the rest of the app answers while a project is being read through
+    const big = join(tmp, 'Big Files'); mkdirSync(big);
+    for (let i = 0; i < 12; i++) writeFileSync(join(big, `clip ${i}.bin`), Buffer.alloc(24 << 20, i + 1));
+    const bp = await api('projects.create', { name: 'Big Files', linkPath: big });
+    if (!bp.ok) throw new Error(bp.error);
+    const r = await page.evaluate(async (projectId) => {
+      const post = async (c, a) => (await fetch('/api/' + c, { method: 'POST', body: JSON.stringify(a) })).json();
+      let done = false, seen = false, answered = 0;
+      const scan = post('files.scan', { projectId, deep: true }).then((x) => { done = true; return x; });
+      while (!done) {
+        const p = (await post('progress', {})).data;
+        if (p.background && /Reading every file/.test(p.label)) { seen = true; await post('projects.list', {}); if (!done) answered++; }
+        await new Promise((f) => setTimeout(f, 5));
+      }
+      return { seen, answered, scan: await scan };
+    }, bp.data.id);
+    if (!r.scan.ok || !r.seen || r.answered < 2) throw new Error('the app waited for the full check: ' + JSON.stringify(r).slice(0, 300));
+    await api('projects.remove', { id: bp.data.id });
+  }
   await toastGone();
   await page.locator('.pathmenu:visible .pathbtn').click();
   await page.locator('.pathmenu:visible .dd-item').filter({ hasText: 'Copy path' }).waitFor();

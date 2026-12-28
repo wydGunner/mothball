@@ -18,6 +18,30 @@ fn strs(a: &Json, k: &str) -> Vec<String> {
     a.get(k).and_then(|x| x.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
+/// Commands that read a lot of files. They take the vault only when they need
+/// it, so with a shared vault ([`call_shared`]) the app stays usable meanwhile.
+fn long_running(w: drive::With, cmd: &str, a: &Json) -> Option<DbResult<Json>> {
+    let flag = |k: &str| a.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+    let run = || -> DbResult<Json> {
+        match cmd {
+            "files.scan" => Ok(files::scan_shared(w, &s(a, "projectId")?, flag("deep"))?.json()),
+            "backup.create" => {
+                files::refresh_all(w)?;
+                let o = backup::Opts { include_files: flag("includeFiles"), max_file_mb: a.get("maxFileMb").and_then(|x| x.as_f64()).unwrap_or(500.0), zip: flag("zip"), auto: false };
+                backup::create_shared(w, &PathBuf::from(s(a, "dest")?), os(a, "projectId").as_deref(), o)
+            }
+            "backup.runDue" => {
+                if drive::with(w, |v| backup::is_due(v, flag("force")))? {
+                    files::refresh_all(w)?;
+                }
+                backup::run_due_shared(w, flag("force"))
+            }
+            _ => backup::inspect_shared(w, &PathBuf::from(s(a, "path")?)),
+        }
+    };
+    matches!(cmd, "files.scan" | "backup.create" | "backup.runDue" | "backup.inspect").then(run)
+}
+
 pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
     let ok = || Ok(Json::obj().with("ok", true));
     if crate::timetravel::blocks(cmd) {
@@ -26,6 +50,9 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
                 return Err("This project is showing an earlier version. Click Back to now first (or Keep this version).".into());
             }
         }
+    }
+    if let Some(r) = long_running(&|f| f(v), cmd, a) {
+        return r;
     }
     match cmd {
         "app.info" => Ok(Json::obj()
@@ -80,7 +107,6 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "tags.list" => projects::all_tags(v),
 
         // files
-        "files.scan" => Ok(files::scan_opts(v, &s(a, "projectId")?, a.get("deep").and_then(|x| x.as_bool()).unwrap_or(false))?.json()),
         "files.list" => files::list(v, &s(a, "projectId")?, a),
         "files.dirs" => files::dirs(v, &s(a, "projectId")?),
         "files.get" => files::get(v, &s(a, "id")?),
@@ -344,18 +370,6 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         ),
 
         // backup & import
-        "backup.create" => files::refresh_all(v).and_then(|_| backup::create_opts(
-            v,
-            &PathBuf::from(s(a, "dest")?),
-            os(a, "projectId").as_deref(),
-            backup::Opts {
-                include_files: a.get("includeFiles").and_then(|x| x.as_bool()).unwrap_or(false),
-                max_file_mb: a.get("maxFileMb").and_then(|x| x.as_f64()).unwrap_or(500.0),
-                zip: a.get("zip").and_then(|x| x.as_bool()).unwrap_or(false),
-                auto: false,
-            },
-        )),
-        "backup.inspect" => backup::inspect(v, &PathBuf::from(s(a, "path")?)),
         "backup.restorePreview" => backup::restore_preview(v, &PathBuf::from(s(a, "path")?), &s(a, "projectId")?),
         "backup.restoreFiles" => backup::restore_files(v, &PathBuf::from(s(a, "path")?), &s(a, "projectId")?, a.get("overwrite").and_then(|x| x.as_bool()).unwrap_or(false)),
         "backup.restoreDatabase" => backup::stage_database_restore(v, &PathBuf::from(s(a, "path")?)),
@@ -363,13 +377,6 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "backup.pendingRestore" => Ok(Json::obj().with("pending", v.data_dir.join(backup::PENDING_DB).exists()).with("problem", backup::restore_problem(v))),
         "backup.schedule" => backup::schedule_get(v),
         "backup.setSchedule" => backup::schedule_set(v, a.get("schedule").unwrap_or(&Json::obj())),
-        "backup.runDue" => {
-            let force = a.get("force").and_then(|x| x.as_bool()).unwrap_or(false);
-            if backup::is_due(v, force)? {
-                files::refresh_all(v)?;
-            }
-            backup::run_due(v, force)
-        }
         "backup.verify" => backup::verify(&PathBuf::from(s(a, "path")?)),
         "drive.status" => drive::status(v),
         "drive.setSettings" => drive::set_settings(v, a.get("settings").unwrap_or(&Json::obj())),
@@ -393,11 +400,24 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
 /// String-in/string-out entry point for IPC layers. Always returns a JSON
 /// envelope: {"ok":true,"data":...} or {"ok":false,"error":"..."}.
 pub fn call(v: &Vault, cmd: &str, args_json: &str) -> String {
+    envelope(args_json, |a| dispatch(v, cmd, a))
+}
+
+/// [`call`] for hosts that keep the vault behind a lock: `w` runs a closure
+/// with it. Most commands hold it throughout; [`long_running`] ones don't.
+pub fn call_shared(w: drive::With, cmd: &str, args_json: &str) -> String {
+    envelope(args_json, |a| match long_running(w, cmd, a) {
+        Some(r) => r,
+        None => drive::with(w, |v| dispatch(v, cmd, a)),
+    })
+}
+
+fn envelope(args_json: &str, run: impl FnOnce(&Json) -> DbResult<Json>) -> String {
     let args = match Json::parse(if args_json.trim().is_empty() { "{}" } else { args_json }) {
         Ok(a) => a,
         Err(e) => return Json::obj().with("ok", false).with("error", format!("bad arguments: {e}")).to_string(),
     };
-    match dispatch(v, cmd, &args) {
+    match run(&args) {
         Ok(d) => Json::obj().with("ok", true).with("data", d).to_string(),
         Err(e) => Json::obj().with("ok", false).with("error", e).to_string(),
     }

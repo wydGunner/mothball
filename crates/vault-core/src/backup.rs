@@ -15,6 +15,7 @@
 //! staged and swapped in on the next start, keeping the current one.
 
 use crate::db::{Db, DbResult};
+use crate::drive::{with, With};
 use crate::json::Json;
 use crate::util::{atomic_write, copy_hashed, now_ms, safe_join, sha256_file, slugify, there, write_verified, CopySide};
 use crate::{p, schema, Vault};
@@ -119,9 +120,37 @@ fn clear_stale_partials(dest: &Path, ours: &Path) {
 }
 
 pub fn create_opts(v: &Vault, dest: &Path, project_id: Option<&str>, o: Opts) -> DbResult<Json> {
+    create_shared(&|f| f(v), dest, project_id, o)
+}
+
+/// Folders an export is being written to right now. Exports don't hold the
+/// vault while they copy, so a second one could be started meanwhile.
+static WRITING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+struct Writing(PathBuf);
+impl Writing {
+    fn begin(dest: &Path) -> DbResult<Writing> {
+        let mut w = WRITING.lock().unwrap_or_else(|p| p.into_inner());
+        if w.iter().any(|d| d == dest) {
+            return Err("An export to this folder is already running. Wait for it to finish.".into());
+        }
+        w.push(dest.to_path_buf());
+        Ok(Writing(dest.to_path_buf()))
+    }
+}
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.lock().unwrap_or_else(|p| p.into_inner()).retain(|d| *d != self.0);
+    }
+}
+
+/// [`create_opts`] holding the vault only for the database copy and the
+/// readable export, not while project files are copied and checked.
+pub fn create_shared(w: With, dest: &Path, project_id: Option<&str>, o: Opts) -> DbResult<Json> {
     if !dest.is_dir() {
         return Err(format!("Backup destination {} is not an accessible folder", dest.display()));
     }
+    let _writing = Writing::begin(dest)?;
+    let _p = crate::progress::begin_background("Exporting", 0);
     let stamp = now_ms();
     let readable = crate::util::iso_utc(stamp).replace([' ', ':'], "-").replace("-UTC", "");
     let mut name = format!("Mothball-backup-{readable}{}", if o.auto { "-auto" } else { "" });
@@ -138,17 +167,20 @@ pub fn create_opts(v: &Vault, dest: &Path, project_id: Option<&str>, o: Opts) ->
     // what each project file contained when it was read
     let mut read_as: std::collections::HashMap<String, String> = Default::default();
     let result = (|| -> DbResult<()> {
-        v.db.exec("VACUUM INTO ?", p![tmp.join("vault.db").to_string_lossy().to_string()])?;
-        let projects: Vec<(String, String, String)> = v
-            .db
-            .query("SELECT id, name, root_path FROM projects WHERE ? IS NULL OR id=?", p![project_id, project_id])?
-            .iter()
-            .map(|r| (r.s("id"), r.s("name"), r.s("root_path")))
-            .collect();
+        let (projects, data_dir) = with(w, |v| {
+            v.db.exec("VACUUM INTO ?", p![tmp.join("vault.db").to_string_lossy().to_string()])?;
+            let list: Vec<(String, String, String)> = v
+                .db
+                .query("SELECT id, name, root_path FROM projects WHERE ? IS NULL OR id=?", p![project_id, project_id])?
+                .iter()
+                .map(|r| (r.s("id"), r.s("name"), r.s("root_path")))
+                .collect();
+            Ok((list, v.data_dir.clone()))
+        })?;
         let mut proj_json = Vec::new();
         for (id, pname, root) in &projects {
             let folder = format!("{}-{}", slugify(pname), &id[..8]);
-            export_project(v, id, &tmp.join("export").join(&folder))?;
+            with(w, |v| export_project(v, id, &tmp.join("export").join(&folder)))?;
             let mut pj = Json::obj().with("id", id.as_str()).with("name", pname.as_str()).with("root", root.as_str()).with("folder", folder.as_str());
             if o.include_files {
                 let rootp = PathBuf::from(root);
@@ -156,7 +188,10 @@ pub fn create_opts(v: &Vault, dest: &Path, project_id: Option<&str>, o: Opts) ->
                     skipped_files.push(Json::obj().with("project", pname.as_str()).with("path", "").with("kind", "unavailable").with("reason", "project folder not reachable"));
                 } else {
                     let mut n = 0i64;
-                    for f in v.db.query("SELECT rel_path, size, sha256 FROM files WHERE project_id=? AND state='present' ORDER BY rel_path", p![id.clone()])? {
+                    let files = with(w, |v| v.db.query("SELECT rel_path, size FROM files WHERE project_id=? AND state='present' ORDER BY rel_path", p![id.as_str()]))?;
+                    let _p = crate::progress::begin(&format!("Copying {pname}"), files.len() as i64);
+                    for f in files {
+                        crate::progress::tick();
                         let rel = f.s("rel_path");
                         if f.i("size") as f64 > o.max_file_mb * 1_048_576.0 {
                             skipped_files.push(Json::obj().with("project", pname.as_str()).with("path", rel.as_str()).with("kind", "tooLarge").with("reason", format!("{OVER_LIMIT}{} MB", o.max_file_mb)));
@@ -190,15 +225,17 @@ pub fn create_opts(v: &Vault, dest: &Path, project_id: Option<&str>, o: Opts) ->
             proj_json.push(pj);
         }
         // project card pictures chosen from outside the projects
-        if let Ok(rd) = std::fs::read_dir(v.data_dir.join("pictures")) {
+        if let Ok(rd) = std::fs::read_dir(data_dir.join("pictures")) {
             std::fs::create_dir_all(tmp.join("pictures")).map_err(|e| e.to_string())?;
             for e in rd.flatten() {
                 std::fs::copy(e.path(), tmp.join("pictures").join(e.file_name())).map_err(|e| e.to_string())?;
             }
         }
         let mut entries = Vec::new();
-        let w = crate::files::walk(&tmp, &crate::files::Ignore::parse(""));
-        for (rel, s) in &w.files {
+        let copied = crate::files::walk(&tmp, &crate::files::Ignore::parse(""));
+        let _p = crate::progress::begin("Checking the copies", copied.files.len() as i64);
+        for (rel, s) in &copied.files {
+            crate::progress::tick();
             let h = sha256_file(&safe_join(&tmp, rel)?).map_err(|e| e.to_string())?;
             if read_as.get(rel).is_some_and(|x| *x != h) {
                 return Err(format!("the copy of {rel} doesn't match the original (failing drive?)"));
@@ -347,9 +384,19 @@ pub fn verify(path: &Path) -> DbResult<Json> {
 
 /// What a backup holds, and how its projects map onto the vault as it is now.
 pub fn inspect(v: &Vault, path: &Path) -> DbResult<Json> {
+    inspect_shared(&|f| f(v), path)
+}
+
+/// [`inspect`] holding the vault only after the backup has been read through.
+pub fn inspect_shared(w: With, path: &Path) -> DbResult<Json> {
+    let _p = crate::progress::begin_background("Checking the backup", 0);
+    let ver = verify(path)?;
+    with(w, |v| inspect_verified(v, path, ver))
+}
+
+fn inspect_verified(v: &Vault, path: &Path, ver: Json) -> DbResult<Json> {
     let mut src = Src::open(path)?;
     let m = src.manifest()?;
-    let ver = verify(path)?;
     let files: Vec<Json> = m.get("files").and_then(|x| x.as_arr()).cloned().unwrap_or_default();
     let mut projects = Vec::new();
     for pj in m.get("projects").and_then(|x| x.as_arr()).cloned().unwrap_or_default() {
@@ -690,7 +737,12 @@ pub fn is_due(v: &Vault, force: bool) -> DbResult<bool> {
 
 /// Runs the scheduled backup if it is due. Returns what happened.
 pub fn run_due(v: &Vault, force: bool) -> DbResult<Json> {
-    let s = schedule_get(v)?;
+    run_due_shared(&|f| f(v), force)
+}
+
+/// [`run_due`] holding the vault only briefly (see [`create_shared`]).
+pub fn run_due_shared(w: With, force: bool) -> DbResult<Json> {
+    let s = with(w, schedule_get)?;
     if !s.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false) && !force {
         return Ok(Json::obj().with("ran", false).with("reason", "off"));
     }
@@ -704,14 +756,17 @@ pub fn run_due(v: &Vault, force: bool) -> DbResult<Json> {
         zip: s.get("zip").and_then(|x| x.as_bool()).unwrap_or(true),
         auto: true,
     };
-    let res = create_opts(v, &dest, None, o);
+    if !force && WRITING.lock().unwrap_or_else(|p| p.into_inner()).contains(&dest) {
+        return Ok(Json::obj().with("ran", false).with("reason", "already running"));
+    }
+    let res = create_shared(w, &dest, None, o);
     let mut removed = Vec::new();
     let mut held = 0;
     let result = match &res {
         Ok(r) => {
             let keep = s.get("keep").and_then(|x| x.as_i64()).unwrap_or(0);
             if keep > 0 {
-                let projects: Vec<String> = v.db.query("SELECT id FROM projects", p![])?.iter().map(|r| r.s("id")).collect();
+                let projects: Vec<String> = with(w, |v| Ok(v.db.query("SELECT id FROM projects", p![])?.iter().map(|r| r.s("id")).collect()))?;
                 let made = r.str_of("path").map(PathBuf::from);
                 (removed, held) = prune_auto(&dest, keep as usize, made.as_deref(), &projects);
             }
@@ -729,11 +784,14 @@ pub fn run_due(v: &Vault, force: bool) -> DbResult<Json> {
         }
         Err(e) => Json::obj().with("ok", false).with("error", e.as_str()),
     };
-    let mut cur = s.clone();
-    cur.set("lastRun", now_ms());
-    cur.set("lastResult", result.clone());
-    cur.remove("nextRun");
-    v.db.exec("INSERT INTO meta(key,value) VALUES ('backup_schedule',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", p![cur.to_string()])?;
+    with(w, |v| {
+        // read again: the schedule may have been changed while this ran
+        let mut cur = schedule_get(v)?;
+        cur.set("lastRun", now_ms());
+        cur.set("lastResult", result.clone());
+        cur.remove("nextRun");
+        v.db.exec("INSERT INTO meta(key,value) VALUES ('backup_schedule',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", p![cur.to_string()])
+    })?;
     Ok(Json::obj().with("ran", true).with("result", result).with("removed", Json::Arr(removed.into_iter().map(Json::from).collect())))
 }
 

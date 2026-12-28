@@ -210,10 +210,14 @@ pub(crate) fn index_backup(v: &Vault, version_id: &str) -> DbResult<()> {
 
 /// After a scan: stores versions for eligible files whose current content is
 /// not stored yet. Returns (stored, errors).
-pub fn capture(v: &Vault, project_id: &str) -> DbResult<(usize, Vec<String>)> {
+///
+/// With a `budget`, stops after about that long and says there's more to do
+/// (the last value), so a big first import doesn't hold the vault throughout.
+pub fn capture(v: &Vault, project_id: &str, budget: Option<std::time::Duration>) -> DbResult<(usize, Vec<String>, bool)> {
+    let started = std::time::Instant::now();
     let (pl, cat) = policy(v, project_id)?;
     if !pl.text && !pl.key_files {
-        return Ok((0, vec![]));
+        return Ok((0, vec![], false));
     }
     let root = projects::root_of(v, project_id)?;
     let key_exts = if pl.key_files { profiles::key_version_exts(&cat).join(",") } else { String::new() };
@@ -254,7 +258,12 @@ pub fn capture(v: &Vault, project_id: &str) -> DbResult<(usize, Vec<String>)> {
     }
     let mut n = 0;
     let mut errs = Vec::new();
+    let mut more = false;
     for f in &rows {
+        if n > 0 && budget.is_some_and(|b| started.elapsed() > b) {
+            more = true;
+            break;
+        }
         let reason = if f.b("has_any") { "auto" } else { "baseline" };
         match add_version(v, f, &root, reason, "") {
             Ok(Some(_)) => n += 1,
@@ -262,7 +271,7 @@ pub fn capture(v: &Vault, project_id: &str) -> DbResult<(usize, Vec<String>)> {
             Err(e) => errs.push(e),
         }
     }
-    Ok((n, errs))
+    Ok((n, errs, more))
 }
 
 /// Makes sure the file's current on-disk content is stored as a version
@@ -900,7 +909,7 @@ mod tests {
         let f = fs::File::options().append(true).open(d.join("main.gsc")).unwrap();
         f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(files::scan(&v, &pid).unwrap().versioned, 1);
-        assert_eq!(capture(&v, &pid).unwrap().0, 0, "idempotent");
+        assert_eq!(capture(&v, &pid, None).unwrap().0, 0, "idempotent");
         let vers = list(&v, &fid).unwrap();
         let vs = vers.as_arr().unwrap();
         assert_eq!(vs.len(), 2);

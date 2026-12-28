@@ -19,7 +19,7 @@ export function busySince(): number | null {
 }
 
 /** What a long operation is doing ({label, done, total}); answered without waiting for it. */
-export async function progress(): Promise<{ label: string; done: number; total: number }> {
+export async function progress(): Promise<{ label: string; done: number; total: number; background?: boolean }> {
   if (isTauri) return JSON.parse(await invoke<string>('vault_progress'));
   const r = await fetch('/api/progress', { method: 'POST', body: '{}' });
   return (await r.json()).data;

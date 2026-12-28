@@ -56,11 +56,9 @@ fn handle(mut s: TcpStream, vault: &Mutex<Vault>, ui: &Path) {
         let dbg = std::env::var_os("PV_WATCH_DEBUG").is_some();
         let t0 = std::time::Instant::now();
         let out = {
-            let v = vault.lock().unwrap_or_else(|e| e.into_inner());
-            let t1 = t0.elapsed();
-            let o = api::call(&v, cmd, &String::from_utf8_lossy(&body));
-            if dbg && (t0.elapsed().as_millis() > 1500 || t1.as_millis() > 1500) {
-                eprintln!("[req] {cmd}: waited {t1:?}, total {:?}", t0.elapsed());
+            let o = api::call_shared(&|f| f(&vault.lock().unwrap_or_else(|e| e.into_inner())), cmd, &String::from_utf8_lossy(&body));
+            if dbg && t0.elapsed().as_millis() > 1500 {
+                eprintln!("[req] {cmd}: {:?}", t0.elapsed());
             }
             o
         };

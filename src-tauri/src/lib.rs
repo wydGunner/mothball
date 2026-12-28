@@ -30,11 +30,13 @@ async fn vault_call(state: tauri::State<'_, AppState>, cmd: String, args: String
     }
     let vault = state.vault.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = vault.lock().unwrap_or_else(|p| p.into_inner());
-        match guard.as_ref() {
-            Some(v) => vault_core::api::call(v, &cmd, &args),
-            None => "{\"ok\":false,\"error\":\"vault not open\"}".to_string(),
-        }
+        // long commands take the vault only when they need it
+        let shared = |f: &mut dyn FnMut(&vault_core::Vault)| {
+            if let Some(v) = vault.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                f(v);
+            }
+        };
+        vault_core::api::call_shared(&shared, &cmd, &args)
     })
     .await
     .map_err(|e| e.to_string())

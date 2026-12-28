@@ -10,7 +10,7 @@ only what is confirmed, and records what was tested and what is still open.
 | 1 | Backup reliability and retention | **Done**, released in 0.16.0 |
 | 2 | Backup verification and restore safety | **Done**, released in 0.16.1 |
 | 3 | File change detection and deep scanning | **Done**, not released yet |
-| 4 | Performance and scalability | Not started |
+| 4 | Performance and scalability | **Done**, not released yet |
 | 5 | Bambu Lab printer matching | Not started |
 | 6 | Code maintainability and refactoring | Not started |
 | 7 | Comprehensive regression and stress testing | Not started |
@@ -309,9 +309,57 @@ earlier version.
 
 * **Not tried on Windows by hand:** a file held open by a real program, and a
   drive unplugged in the middle of a scan.
-* **The full check is only run when asked for**, and it holds the vault while it
-  reads, so the app waits. Phase 4 (performance) should let it run in the
-  background.
+* **The full check is only run when asked for.**
 * **A folder that's there but empty** (a mount point with nothing mounted)
   still looks like every file was deleted. Nothing is lost: the records and
   versions stay, and the files are marked present again when they're back.
+
+---
+
+## Phase 4: Performance and scalability
+
+### Measured first
+
+Release build, Linux, a project with 800 MB in 8 big files plus 5,000 or 50,000
+small ones. Every screen's data, unchanged rescans and the background watcher
+were already quick (under half a second at 50,000 files), so they were left
+alone. Two things were slow, both about reading file contents:
+
+* SHA-256 ran at about 240 MB/s. Scans, backups, checks and snapshots all wait on it.
+* The app's one lock on the vault was held while files were read, so nothing else
+  could happen until a scan, full check or export finished.
+
+### What changed
+
+* **SHA-256 uses the processor's SHA instructions** when it has them, and the
+  portable code otherwise. A test compares the two at every length around the
+  block boundaries and on big data.
+* **Scans read files without holding the vault** (`files::scan_shared`): look up
+  what's known, read what's new or changed, then record it. What was read is only
+  used if the file's size and date are still the same when it's recorded, and the
+  date isn't too recent to trust; otherwise it's read again. The background
+  watcher and the refresh before a backup work the same way.
+* **Exports and checking an export** hold the vault only for the database copy and
+  the readable export. A second export to the same folder is refused while one is
+  running, and schedule changes made during a run are kept.
+* **Saving versions after a scan** is done in steps of about 0.2 seconds.
+* **A full check no longer rewrites records that haven't changed.**
+* The busy card says whether you can keep working.
+
+### Results
+
+| Operation | 5,000 files | 50,000 files |
+|---|---|---|
+| Full check: app blocked | 3.5 s before, at most 0.03 s now | 9.8 s before, at most 0.24 s now |
+| First scan: longest single wait | 3.7 s before, 0.2 s now | 12.6 s before, 2.2 s now |
+| Export with project files: longest single wait | the whole export before, 0.07 s now | the whole export before, 0.1 s now |
+| Snapshot | 6.4 s before, 1.6 s now | 9.2 s before, 4.2 s now |
+
+### Remaining concerns
+
+* **Snapshots, imports, updates from a download and restores from an exported copy**
+  still hold the vault. They're faster now, but a very big one still makes the app wait.
+* **Measured on Linux with a fast disk.** On a hard drive or USB drive, reading
+  is the limit, and not holding the vault matters more than the faster SHA-256.
+* **The first scan of a huge project** still holds the vault for a moment while
+  its files are recorded and indexed for search.
