@@ -7,7 +7,7 @@ only what is confirmed, and records what was tested and what is still open.
 
 | # | Phase | State |
 |---|-------|-------|
-| 1 | Backup reliability and retention | **Done** (local commit, not released) |
+| 1 | Backup reliability and retention | **Done**, released in 0.16.0 |
 | 2 | Backup verification and restore safety | Not started |
 | 3 | File change detection and deep scanning | Not started |
 | 4 | Performance and scalability | Not started |
