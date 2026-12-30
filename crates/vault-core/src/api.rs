@@ -82,6 +82,7 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "printers.remove" => printers::remove(v, &s(a, "id")?),
         "printers.resetCertificate" => printers::reset_certificate(v, &s(a, "id")?),
         "printers.history" => printers::history_json(v, a.get("limit").and_then(|x| x.as_i64()).unwrap_or(50).clamp(1, 300) as usize),
+        "printers.outcome" => printers::outcome(v, &s(a, "key")?, a.get("success").and_then(|x| x.as_bool()).unwrap_or(false)),
         "printers.assign" => printers::assign(v, &s(a, "key")?, os(a, "projectId").as_deref(), a.get("remember").and_then(|x| x.as_bool()).unwrap_or(false)),
         "projects.list" => projects::list(v),
         "projects.get" => {

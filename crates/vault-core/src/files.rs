@@ -443,6 +443,12 @@ pub fn scan_shared(w: With, project_id: &str, deep: bool) -> DbResult<ScanReport
         scan_with(v, project_id, deep, if same_folder { &read } else { &none }, false)
     })?;
     drop(read);
+    if rep.added + rep.modified + rep.moved + rep.restored > 0 {
+        // a print that had no project may be of one of these files
+        if let Err(e) = with(w, |v| crate::printers::rematch(v).map(|_| ())) {
+            eprintln!("[printers] could not look for matching prints: {e}");
+        }
+    }
     // versions of new and changed files, a little at a time
     let mut errs: std::collections::BTreeSet<String> = Default::default();
     loop {

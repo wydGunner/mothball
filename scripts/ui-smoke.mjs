@@ -1727,6 +1727,7 @@ const fakePrinter = await new Promise((resolve) => {
   srv.listen(0, '127.0.0.1', () => resolve({
     port: srv.address().port,
     report(obj) { last = { ...(last || {}), ...obj }; for (const c of clients) send(c, obj); },
+    drop(obj) { last = { ...last, ...obj }; for (const c of clients) c.destroy(); }, // missed by the app, seen when it reconnects
     close() { for (const c of clients) c.destroy(); srv.close(); },
   }));
 });
@@ -1919,8 +1920,35 @@ await step('Prints: plates from a .3mf, checked off by hand and by the printer',
   if (shots) await page.locator('.prints').screenshot({ path: join(shots, 'x-prints-all.png') });
   await page.getByRole('tab', { name: /Overview/ }).click();
   await page.locator('.ov2-card').filter({ hasText: 'Prints' }).getByText('2 of 7').waitFor();
-  await api('projects.remove', { id: made.data.id });
   await page.getByRole('button', { name: 'Dashboard' }).click();
+  // the connection drops during one print, and the printer is on another when it's back:
+  // nobody knows how the first one went, so it asks
+  const t1 = Math.floor(Date.now() / 1000) - 600;
+  fakePrinter.report(job({ gcode_state: 'RUNNING', subtask_name: 'Arcade Clock_Case', mc_percent: 1, gcode_start_time: String(t1) }));
+  await page.waitForTimeout(1500);
+  fakePrinter.drop({ subtask_name: 'arcade clock test fit', gcode_file: '', gcode_start_time: String(t1 + 300) });
+  await page.getByRole('button', { name: 'Printers' }).click();
+  const drawer = page.locator('.drawer');
+  const lost = drawer.locator('.print-row').filter({ hasText: 'Arcade Clock_Case' });
+  await lost.getByText('Ended while Mothball was not connected').waitFor({ timeout: 30000 });
+  fakePrinter.report({ gcode_state: 'FINISH', mc_percent: 100 });
+  const fit = drawer.locator('.print-row').filter({ hasText: 'arcade clock test fit' });
+  await fit.getByRole('button', { name: 'Add to Arcade Clock' }).waitFor({ timeout: 15000 }); // not sure, so only offered
+  if (shots) await page.screenshot({ path: join(shots, 'x-print-matching.png') });
+  await lost.getByRole('button', { name: 'It printed' }).click();
+  await lost.getByText('Did it print?').waitFor({ state: 'detached' });
+  await fit.getByRole('button', { name: 'Add to Arcade Clock' }).click();
+  await fit.getByRole('link', { name: 'Arcade Clock' }).waitFor();
+  const count = async () => (await api('prints.summaries')).data[made.data.id].done;
+  if (await count() !== 3) throw new Error('the answered print was not counted');
+  // moved to another project: no longer counted here
+  await lost.getByRole('button', { name: 'Move…' }).click();
+  await lost.getByRole('combobox', { name: 'Project' }).selectOption({ label: 'Desk Cat' });
+  await lost.getByRole('button', { name: 'Move', exact: true }).click();
+  await lost.getByRole('link', { name: 'Desk Cat' }).waitFor();
+  if (await count() !== 2) throw new Error('the moved print still counts');
+  await page.keyboard.press('Escape');
+  await api('projects.remove', { id: made.data.id });
   await page.reload();
 });
 

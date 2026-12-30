@@ -49,7 +49,7 @@ export function Dashboard({ nav, onNew }: { nav: Nav; onNew: () => void }) {
   const [drawer, setDrawer] = useState<null | 'attention' | 'recent' | 'printers'>(null);
   // reload history when a scan lands or a printer's job changes (a print just ended)
   const [printHistory, reloadHistory] = usePrintHistory(`${dashStamp}|${(printers || []).map((p) => `${p.stage}:${p.job}`).join(',')}`);
-  const unassigned = printHistory.filter((h) => !h.projectId).length;
+  const unassigned = printHistory.filter((h) => !h.projectId || h.result === 'unknown').length;
   const attCount = dash.data?.attention.length || 0;
 
   const list = useMemo(() => {

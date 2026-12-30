@@ -11,7 +11,7 @@ only what is confirmed, and records what was tested and what is still open.
 | 2 | Backup verification and restore safety | **Done**, released in 0.16.1 |
 | 3 | File change detection and deep scanning | **Done**, released in 0.17.0 |
 | 4 | Performance and scalability | **Done**, released in 0.17.0 |
-| 5 | Bambu Lab printer matching | Started: jobs from named plates now find their project (see `prints.rs`). Not tried with a real Bambu Studio file yet |
+| 5 | Bambu Lab printer matching | **Done**, not released yet. Not tried with a real printer or Bambu Studio file |
 | 6 | Code maintainability and refactoring | Not started |
 | 7 | Comprehensive regression and stress testing | Not started |
 | 8 | Documentation and GitHub presentation | Not started |
@@ -363,3 +363,32 @@ alone. Two things were slow, both about reading file contents:
   is the limit, and not holding the vault matters more than the faster SHA-256.
 * **The first scan of a huge project** still holds the vault for a moment while
   its files are recorded and indexed for search.
+
+---
+
+## Phase 5: Bambu Lab printer matching
+
+### Issues found
+
+| # | Issue | Effect | Fix |
+|---|---|---|---|
+| 5.1 | After a lost connection, a finish was credited to the job that ran before it, even when the printer was showing another one | A print that failed could be logged and checked off as printed | After missed reports the job's name and start time are compared. A job nobody saw end is recorded as unknown, and Mothball asks |
+| 5.2 | A job that ended unseen while another one started was dropped without a word | Prints missing from the history | Same as 5.1 |
+| 5.3 | Without a start time from the printer, jobs were told apart by name and day | The second copy printed on a day wasn't counted | Each time a job is seen starting it's a new one |
+| 5.4 | The running job was only kept in memory | A print that ended while Mothball was closed lost its filament use, or was ignored when the printer gives no start time | It's kept in the database until the job ends |
+| 5.5 | Old and new status were mixed after reconnecting | A partial report could be read with the old job's name | The old status is cleared, and Mothball waits for the whole new one |
+| 5.6 | Jobs from plates with a name never matched | No history and no progress for them | `prints::find_plate` knows how Bambu Studio names jobs (0.17.0) |
+| 5.7 | "Clock Red.3mf" and plate Red of "Clock.3mf" were the same to the matcher | The wrong plate, or no match | A name that matches to the letter wins |
+| 5.8 | Matching happened once, when the print ended | A file saved or added later never got its print | Prints of the last 7 days without a project are looked at again when files change, or when a name is remembered |
+| 5.9 | A wrong match couldn't be corrected | Wrong history and progress | **Move** takes it out of one project, with its count, and puts it in another |
+
+A name that only looks like a project's is offered as **Add to ...**, never used on its own.
+
+### Remaining concerns
+
+* **Tested with a simulated printer only.** The job names follow Bambu Studio's
+  source; a real X2D or P1S may differ.
+* **When a print ended unseen**, its end time is when Mothball noticed, so no
+  duration is shown.
+* **Two files with the same name in two 3D printing projects** still match
+  neither. The print waits to be assigned.

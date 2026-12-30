@@ -278,7 +278,7 @@ pub fn label(v: &Vault, at: &PlateRef) -> String {
 
 /// For comparing names: Bambu Studio drops characters Windows can't have in file
 /// names, and printers may change spaces.
-fn key(s: &str) -> String {
+pub(crate) fn key(s: &str) -> String {
     s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
@@ -291,6 +291,11 @@ fn plate_number(job: &str, gcode_file: &str) -> Option<i64> {
         let l = job.trim().to_lowercase();
         l.rfind("_plate_").and_then(|i| l[i + 7..].parse().ok())
     })
+}
+
+/// A job's name the way Bambu Studio writes it, without what it leaves out.
+fn plain(s: &str) -> String {
+    s.trim().to_lowercase().chars().filter(|c| !r#"<>[]:/\|?*""#.contains(*c)).collect()
 }
 
 /// The plate a print job is, if that can be told for sure. Bambu Studio calls a
@@ -316,6 +321,7 @@ pub fn find_plate(v: &Vault, project_id: Option<&str>, job: &str, gcode_file: &s
     };
     let number = plate_number(job, gcode_file);
     let mut hits: Vec<(PlateRef, bool, bool, i64)> = Vec::new(); // plate, 3D printing project, still to print, newest file
+    let mut to_the_letter: Vec<bool> = Vec::new();
     for f in rows.iter().filter(|f| listed.contains(&f.s("id"))) {
         let file = key(stem(&f.s("name")));
         if file.is_empty() || !want.starts_with(&file) {
@@ -344,8 +350,17 @@ pub fn find_plate(v: &Vault, project_id: Option<&str>, job: &str, gcode_file: &s
         if let Some(pl) = pl {
             let n = |k: &str| pl.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
             let open = pl.get("skipped").and_then(|x| x.as_bool()) != Some(true) && n("done") < n("want");
+            let named = pl.str_of("name").filter(|n| !n.is_empty());
+            let stem = stem(&f.s("name")).to_string();
+            let written = [stem.clone(), format!("{stem}_plate_{}", index(pl)), format!("{stem}_{}", named.unwrap_or_default())];
+            to_the_letter.push(written.iter().any(|w| plain(w) == plain(job)));
             hits.push((PlateRef { project_id: f.s("project_id"), file_id: f.s("id"), plate: index(pl) }, f.s("category") == "3d-printing", open, f.i("mtime")));
         }
+    }
+    // "Clock Red.3mf" is a better answer for "Clock Red" than plate Red of "Clock.3mf"
+    if to_the_letter.contains(&true) {
+        let mut keep = to_the_letter.iter();
+        hits.retain(|_| *keep.next().unwrap());
     }
     // the same file in several projects: only when one of them is for printing
     let projects: HashSet<&str> = hits.iter().map(|h| h.0.project_id.as_str()).collect();
@@ -370,6 +385,12 @@ pub fn finished(v: &Vault, project_id: &str, job: &str, gcode_file: &str, ended_
         k.last_at = Some(ended_at);
     })?;
     Ok(Some(at))
+}
+
+/// The print turned out to be of something else: one fewer done.
+pub fn take_back(v: &Vault, at: &PlateRef) {
+    // a file that's gone since has nothing left to correct
+    let _ = save(v, at, |k| k.done -= 1);
 }
 
 // ---------------------------------------------------------------- print log
@@ -466,6 +487,16 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_exactly_the_jobs_name_wins_over_a_plate_that_sounds_like_it() {
+        let (_t, v, d, pid) = clock();
+        write_3mf(&d.join("Mario Clock Red parts.3mf"), &[("", &["Lid"], None)]);
+        crate::files::scan(&v, &pid).unwrap();
+        let file = |job: &str| { let at = find_plate(&v, None, job, "").unwrap().unwrap(); v.db.one("SELECT name FROM files WHERE id=?", p![at.file_id.as_str()]).unwrap().unwrap().s("name") };
+        assert_eq!(file("Mario Clock Red parts"), "Mario Clock Red parts.3mf");
+        assert_eq!(file("Mario Clock_Red parts"), "Mario Clock.3mf");
+    }
+
+    #[test]
     fn lists_every_plate_with_what_the_slicer_knows() {
         let (_t, v, _d, pid) = clock();
         let p = plates(&v, &pid);
@@ -530,7 +561,7 @@ mod tests {
         assert_eq!(plate("Mario Clock_Something else", ""), None);
         assert_eq!(plate("Other", "/data/Metadata/plate_1.gcode"), None);
         // named plates used to match no project at all
-        assert_eq!(crate::printers::match_project(&v, "Mario Clock_Red parts").unwrap().as_deref(), Some(pid.as_str()));
+        assert_eq!(crate::printers::match_project(&v, "Mario Clock_Red parts", "").unwrap().as_deref(), Some(pid.as_str()));
         // a sliced copy beside the project file isn't a second thing to print
         let d = t.0.join("clock");
         std::fs::copy(d.join("Mario Clock.3mf"), d.join("Mario Clock.gcode.3mf")).unwrap();

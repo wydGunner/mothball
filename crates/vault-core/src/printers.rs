@@ -185,6 +185,7 @@ pub fn remove(v: &Vault, id: &str) -> DbResult<Json> {
     list.retain(|p| p.id != id);
     save_configs(v, &list)?;
     live().lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    v.db.exec("DELETE FROM meta WHERE key=?", p![format!("printer-job:{id}")])?;
     Ok(Json::obj().with("ok", true))
 }
 
@@ -387,7 +388,7 @@ fn playing(v: &Vault, job: &str, file: &str) -> Option<crate::prints::PlateRef> 
     if let Some(x) = m.get(&k) {
         return x.1.clone();
     }
-    let pid = match_project(v, job).ok().flatten();
+    let pid = match_project(v, job, file).ok().flatten();
     let at = pid.and_then(|p| crate::prints::find_plate(v, Some(&p), job, file).ok().flatten());
     m.insert(k, (Instant::now(), at.clone()));
     at
@@ -538,20 +539,33 @@ pub struct Finished {
     pub key: String,
     pub name: String,
     pub file: String,
-    /// success | failure | stopped
+    /// success | failure | stopped | unknown (it ended while not connected, nobody saw how)
     pub result: String,
     pub error: Option<String>,
     pub started_at: Option<i64>,
     pub ended_at: i64,
     /// True when the job was never seen running (the app was closed).
     pub late: bool,
+    /// Ended while not connected, so when it ended isn't known.
+    pub gap: bool,
     /// Spools used: type, brand, colour, and grams where the spool's level is known.
     pub filaments: Vec<Json>,
 }
 
+struct Job {
+    key: String,
+    name: String,
+    file: String,
+    /// as the printer says; not every printer does
+    start: Option<i64>,
+    seen_at: i64,
+}
+
 #[derive(Default)]
 pub struct Tracker {
-    running: Option<(String, String, String, Option<i64>)>, // key, name, file, start
+    running: Option<Job>,
+    /// reports were missed since the last one (reconnected, or just opened)
+    pub gap: bool,
     last_final: Option<String>,
     /// spool levels when the job started, and every spool seen feeding during it
     start_spools: Vec<Json>,
@@ -604,45 +618,65 @@ fn start_ms(r: &Json) -> Option<i64> {
     (s > 0).then(|| if s < 10_000_000_000 { s * 1000 } else { s })
 }
 
-fn job_key(r: &Json, name: &str) -> String {
-    match start_ms(r) {
-        Some(s) => format!("{name}|{s}"),
-        // no start time: one job per name per day is the best that can be told apart
-        None => format!("{name}|day{}", now_ms() / 86_400_000),
-    }
-}
-
 impl Tracker {
-    /// Feed the merged report; returns a job that just ended.
-    pub fn update(&mut self, r: &Json, now: i64) -> Option<Finished> {
+    /// Feed the merged report; returns the jobs that ended since the last one.
+    pub fn update(&mut self, r: &Json, now: i64) -> Vec<Finished> {
+        let mut out = Vec::new();
         let stage = r.str_of("gcode_state").unwrap_or_default().to_uppercase();
         let name = job_name(r);
         let file = r.str_of("gcode_file").unwrap_or_default();
+        let start = start_ms(r);
+        // Reports in between were missed. The job that was running may have ended
+        // and others may have come and gone, so check it's still the same one.
+        let after_gap = self.gap;
+        if after_gap {
+            if stage.is_empty() || (name.is_empty() && r.get("subtask_name").is_none()) {
+                return out; // only part of the status so far
+            }
+            self.gap = false;
+            if let Some(run) = &self.running {
+                let same = run.name == name && !matches!((run.start, start), (Some(a), Some(b)) if a != b);
+                // idle again: it may just as well have finished as been stopped
+                if !same || stage == "IDLE" {
+                    let run = self.running.take().unwrap();
+                    self.last_final = Some(run.key.clone());
+                    self.used.clear();
+                    self.start_spools.clear();
+                    if now - run.seen_at < LATE_WINDOW_MS {
+                        out.push(Finished { key: run.key, name: run.name, file: run.file, result: "unknown".into(), error: None, started_at: run.start, ended_at: now, late: false, gap: true, filaments: vec![] });
+                    }
+                }
+            }
+        }
         match stage.as_str() {
             "PREPARE" | "RUNNING" | "PAUSE" | "SLICING" if !name.is_empty() => {
-                let key = job_key(r, &name);
-                if self.running.as_ref().map(|x| &x.0) != Some(&key) {
-                    self.running = Some((key, name, file, start_ms(r)));
-                    self.start_spools = spools(r);
-                    self.used.clear();
-                    self.joined_late = num(r, "mc_percent").unwrap_or(0.0) > 2.0;
+                // without a start time from the printer, a job of the same name is the same one until it ends
+                let same = self.running.as_ref().is_some_and(|x| x.name == name && (x.start == start || start.is_none()));
+                if !same {
+                    let named = self.running.as_ref().is_some_and(|x| x.name == name && x.start.is_none());
+                    let key = format!("{name}|{}", start.map(|s| s.to_string()).unwrap_or_else(|| format!("seen{now}")));
+                    if !named {
+                        self.start_spools = spools(r);
+                        self.used.clear();
+                        self.joined_late = num(r, "mc_percent").unwrap_or(0.0) > 2.0;
+                    }
+                    self.running = Some(Job { key, name, file, start, seen_at: now });
                 }
                 self.note_spools(r);
-                None
             }
             "FINISH" | "FAILED" => {
                 let (key, name, file, start, late) = match self.running.take() {
-                    Some((k, n, f, s)) => (k, n, f, s, false),
-                    None if !name.is_empty() => (job_key(r, &name), name, file, start_ms(r), true),
-                    None => return None,
+                    Some(j) => (j.key, j.name, j.file, j.start, false),
+                    None if !name.is_empty() => (format!("{name}|{}", start.map(|s| s.to_string()).unwrap_or_else(|| "unseen".into())), name, file, start, true),
+                    None => return out,
                 };
                 if self.last_final.as_deref() == Some(&key) {
-                    return None;
+                    return out;
                 }
                 self.last_final = Some(key.clone());
                 let ok = stage == "FINISH" && error_code(r).is_none();
                 let filaments = if late { Vec::new() } else { self.usage(r) };
-                Some(Finished {
+                out.push(Finished {
                     key,
                     name,
                     file,
@@ -651,17 +685,45 @@ impl Tracker {
                     started_at: start,
                     ended_at: now,
                     late,
+                    gap: after_gap,
                     filaments,
-                })
+                });
             }
             "IDLE" => {
                 // went idle without finishing: stopped from the printer
-                let (key, name, file, start) = self.running.take()?;
-                self.last_final = Some(key.clone());
-                let filaments = self.usage(r);
-                Some(Finished { key, name, file, result: "stopped".into(), error: error_code(r), started_at: start, ended_at: now, late: false, filaments })
+                if let Some(j) = self.running.take() {
+                    self.last_final = Some(j.key.clone());
+                    let filaments = self.usage(r);
+                    out.push(Finished { key: j.key, name: j.name, file: j.file, result: "stopped".into(), error: error_code(r), started_at: j.start, ended_at: now, late: false, gap: false, filaments });
+                }
             }
-            _ => None,
+            _ => {}
+        }
+        out
+    }
+
+    /// The running job, kept so a print that ends while Mothball is closed is
+    /// still known when it's opened again.
+    fn state(&self) -> Json {
+        let Some(j) = &self.running else { return Json::Null };
+        Json::obj()
+            .with("key", j.key.as_str()).with("name", j.name.as_str()).with("file", j.file.as_str()).with("start", j.start).with("seenAt", j.seen_at)
+            .with("joinedLate", self.joined_late)
+            .with("startSpools", Json::Arr(self.start_spools.clone()))
+            .with("used", Json::Arr(self.used.values().cloned().collect()))
+    }
+
+    fn restore(j: &Json) -> Tracker {
+        let list = |k: &str| j.get(k).and_then(|x| x.as_arr()).cloned().unwrap_or_default();
+        let n = |k: &str| j.get(k).and_then(|x| x.as_i64());
+        let running = j.str_of("key").map(|key| Job { key, name: j.str_of("name").unwrap_or_default(), file: j.str_of("file").unwrap_or_default(), start: n("start"), seen_at: n("seenAt").unwrap_or(0) });
+        Tracker {
+            running,
+            start_spools: list("startSpools"),
+            used: list("used").into_iter().map(|s| (s.str_of("key").unwrap_or_default(), s)).collect(),
+            joined_late: j.get("joinedLate").and_then(|x| x.as_bool()).unwrap_or(true),
+            gap: true,
+            ..Default::default()
         }
     }
 }
@@ -696,7 +758,7 @@ fn norm(s: &str) -> String {
 
 /// The project a job belongs to: a remembered rule, else the one project that
 /// has a model or plate file with the job's name (3D-printing projects first).
-pub fn match_project(v: &Vault, name: &str) -> DbResult<Option<String>> {
+pub fn match_project(v: &Vault, name: &str, gcode_file: &str) -> DbResult<Option<String>> {
     let n = norm(name);
     if n.is_empty() {
         return Ok(None);
@@ -707,7 +769,7 @@ pub fn match_project(v: &Vault, name: &str) -> DbResult<Option<String>> {
         }
     }
     // "Clock_Red parts": the file's name plus the plate's
-    if let Some(at) = crate::prints::find_plate(v, None, name, "")? {
+    if let Some(at) = crate::prints::find_plate(v, None, name, gcode_file)? {
         return Ok(Some(at.project_id));
     }
     let rows = v.db.query(
@@ -760,6 +822,9 @@ fn log_to_project(v: &Vault, pid: &str, h: &Json) -> DbResult<()> {
         return Ok(());
     }
     let result = h.str_of("result").unwrap_or_default();
+    if result == "unknown" {
+        return Ok(()); // once it's known how it went, see `outcome`
+    }
     let printer = h.str_of("printer").unwrap_or_default();
     let name = h.str_of("name").unwrap_or_default();
     let mins = h.get("minutes").and_then(|m| m.as_i64());
@@ -812,8 +877,8 @@ fn log_to_project(v: &Vault, pid: &str, h: &Json) -> DbResult<()> {
 }
 
 /// The slicer's filament estimate for this job, from the plate it was.
-fn sliced_estimate(v: &Vault, pid: &str, f: &Finished) -> Option<(f64, Vec<Json>)> {
-    let at = crate::prints::find_plate(v, Some(pid), &f.name, &f.file).ok()??;
+fn sliced_estimate(v: &Vault, pid: &str, name: &str, file: &str) -> Option<(f64, Vec<Json>)> {
+    let at = crate::prints::find_plate(v, Some(pid), name, file).ok()??;
     let list = crate::prints::list(v, pid).ok()?;
     let file = list.get("files")?.as_arr()?.iter().find(|x| x.str_of("fileId").as_deref() == Some(at.file_id.as_str()))?.clone();
     let plate = file.get("plates")?.as_arr()?.iter().find(|p| p.get("index").and_then(|x| x.as_i64()) == Some(at.plate))?.clone();
@@ -839,10 +904,10 @@ pub fn record(v: &Vault, printer: &Printer, f: &Finished) -> DbResult<bool> {
             _ => return Ok(false),
         }
     }
-    let pid = match_project(v, &f.name)?;
-    let minutes = f.started_at.filter(|_| !f.late).map(|s| ((f.ended_at - s) / 60_000).max(0));
+    let pid = match_project(v, &f.name, &f.file)?;
+    let minutes = f.started_at.filter(|_| !f.late && !f.gap).map(|s| ((f.ended_at - s) / 60_000).max(0));
     let measured: i64 = f.filaments.iter().filter_map(|x| x.get("grams").and_then(|g| g.as_i64())).sum();
-    let estimate = pid.as_deref().and_then(|p| sliced_estimate(v, p, f));
+    let estimate = pid.as_deref().and_then(|p| sliced_estimate(v, p, &f.name, &f.file));
     let h = Json::obj()
         .with("key", f.key.as_str())
         .with("printerId", printer.id.as_str())
@@ -863,6 +928,7 @@ pub fn record(v: &Vault, printer: &Printer, f: &Finished) -> DbResult<bool> {
         log_to_project(v, pid, &h)?;
     }
     hist.insert(0, h);
+    hist.sort_by_key(|h| -h.get("endedAt").and_then(|x| x.as_i64()).unwrap_or(0));
     hist.truncate(HISTORY_MAX);
     meta_set(v, "printer-history", &Json::Arr(hist))?;
     watch::bump(v)?;
@@ -871,7 +937,10 @@ pub fn record(v: &Vault, printer: &Printer, f: &Finished) -> DbResult<bool> {
 
 pub fn history_json(v: &Vault, limit: usize) -> DbResult<Json> {
     let names: HashMap<String, String> = v.db.query("SELECT id, name FROM projects", p![])?.into_iter().map(|r| (r.s("id"), r.s("name"))).collect();
-    let out = history(v)?
+    let hist = history(v)?;
+    let waiting = |h: &Json| h.get("dismissed").and_then(|d| d.as_bool()) != Some(true) && !h.str_of("projectId").is_some_and(|id| names.contains_key(&id));
+    let known = if hist.iter().take(limit).any(waiting) { candidates(v)? } else { Vec::new() };
+    let out = hist
         .into_iter()
         .filter(|h| h.get("dismissed").and_then(|d| d.as_bool()) != Some(true))
         .take(limit)
@@ -881,38 +950,144 @@ pub fn history_json(v: &Vault, limit: usize) -> DbResult<Json> {
             } else if h.str_of("projectId").is_some() {
                 h.set("projectId", Json::Null); // project was removed
             }
+            if h.str_of("projectName").is_none() {
+                if let Some(id) = suggest(&known, &h.str_of("name").unwrap_or_default()) {
+                    h.set("suggestName", names.get(&id).cloned());
+                    h.set("suggestId", id);
+                }
+            }
             h
         })
         .collect();
     Ok(Json::Arr(out))
 }
 
-/// Assign a recorded job to a project (or dismiss it with no project). With
-/// `remember`, later jobs with the same name go to that project automatically.
+/// Names that say which 3D printing project a print may be for.
+fn candidates(v: &Vault) -> DbResult<Vec<(String, String)>> {
+    let rows = v.db.query(
+        "SELECT id AS pid, name FROM projects WHERE category='3d-printing'
+         UNION SELECT f.project_id, f.name FROM files f JOIN projects p ON p.id=f.project_id
+           WHERE p.category='3d-printing' AND f.state='present' AND f.ext IN ('3mf','stl','obj','step','stp','f3d','scad')",
+        p![],
+    )?;
+    let mut out: Vec<(String, String)> = rows.iter().map(|r| {
+        let n = r.s("name");
+        let n = n.rsplit_once('.').filter(|x| ["3mf", "stl", "obj", "step", "stp", "f3d", "scad"].contains(&x.1.to_lowercase().as_str())).map(|x| x.0.to_string()).unwrap_or(n);
+        (r.s("pid"), crate::prints::key(n.strip_suffix(".gcode").unwrap_or(&n)))
+    }).collect();
+    out.extend(rules(v)?.into_iter().map(|(name, pid)| (pid, crate::prints::key(name.rsplit_once('_').map(|x| x.0).unwrap_or(&name)))));
+    out.retain(|x| x.1.chars().count() >= 4);
+    Ok(out)
+}
+
+/// A guess for a print that couldn't be matched for sure: the one project with
+/// the longest name found in the job's name. Only ever offered, never used alone.
+fn suggest(known: &[(String, String)], job: &str) -> Option<String> {
+    let job = crate::prints::key(job);
+    let best = known.iter().filter(|x| job.contains(&x.1)).map(|x| x.1.len()).max()?;
+    let mut ids: Vec<&String> = known.iter().filter(|x| x.1.len() == best && job.contains(&x.1)).map(|x| &x.0).collect();
+    ids.dedup();
+    ids.iter().all(|x| *x == ids[0]).then(|| ids[0].clone())
+}
+
+/// Takes a print back out of a project it was logged to by mistake.
+fn unlog(v: &Vault, pid: &str, key: &str) -> DbResult<()> {
+    let Some(row) = v.db.one("SELECT module_json FROM projects WHERE id=?", p![pid])? else { return Ok(()) };
+    let mut module = Json::parse(&row.s("module_json")).unwrap_or(Json::obj());
+    let mut log = module.get("printLog").and_then(|l| l.as_arr()).cloned().unwrap_or_default();
+    let Some(i) = log.iter().position(|e| e.str_of("key").as_deref() == Some(key)) else { return Ok(()) };
+    let e = log.remove(i);
+    module.set("printLog", Json::Arr(log));
+    v.db.exec("UPDATE projects SET module_json=? WHERE id=?", p![module.to_string(), pid])?;
+    if let (Some("success"), Some(file_id), Some(plate)) = (e.str_of("result").as_deref(), e.str_of("fileId"), e.get("plate").and_then(|x| x.as_i64())) {
+        crate::prints::take_back(v, &crate::prints::PlateRef { project_id: pid.to_string(), file_id, plate });
+    }
+    timeline::add(v, pid, "print", &format!("Not a print of this project: {}", e.str_of("notes").unwrap_or_default()), "", None, false)?;
+    Ok(())
+}
+
+/// Puts a recorded job in a project: fills in the slicer's estimate and logs it.
+fn attach(v: &Vault, h: &mut Json, pid: &str) -> DbResult<()> {
+    h.set("projectId", pid);
+    h.remove("dismissed");
+    let est = sliced_estimate(v, pid, &h.str_of("name").unwrap_or_default(), &h.str_of("file").unwrap_or_default());
+    h.set("estimatedGrams", est.as_ref().map(|e| e.0));
+    h.set("estimatedFilaments", est.map(|e| Json::Arr(e.1)));
+    log_to_project(v, pid, h)
+}
+
+/// Assign a recorded job to a project, move it to another one, or dismiss it
+/// with no project. With `remember`, later jobs with the same name go to that
+/// project automatically.
 pub fn assign(v: &Vault, key: &str, project_id: Option<&str>, remember: bool) -> DbResult<Json> {
     let mut hist = history(v)?;
     let h = hist.iter_mut().find(|h| h.str_of("key").as_deref() == Some(key)).ok_or("That print is no longer in the history")?;
+    if let Some(pid) = project_id {
+        v.db.one("SELECT 1 FROM projects WHERE id=?", p![pid])?.ok_or("Project not found")?;
+    }
+    if let Some(old) = h.str_of("projectId").filter(|old| project_id != Some(old.as_str())) {
+        unlog(v, &old, key)?;
+    }
     match project_id {
         Some(pid) => {
-            v.db.one("SELECT 1 FROM projects WHERE id=?", p![pid])?.ok_or("Project not found")?;
-            h.set("projectId", pid);
-            h.remove("dismissed");
-            let snapshot = h.clone();
             if remember {
                 let mut r = meta_get(v, "printer-rules")?;
                 if !matches!(r, Json::Obj(_)) {
                     r = Json::obj();
                 }
-                r.set(&norm(&snapshot.str_of("name").unwrap_or_default()), pid);
+                r.set(&norm(&h.str_of("name").unwrap_or_default()), pid);
                 meta_set(v, "printer-rules", &r)?;
             }
-            log_to_project(v, pid, &snapshot)?;
+            attach(v, h, pid)?;
         }
-        None => h.set("dismissed", true),
+        None => {
+            h.set("projectId", Json::Null);
+            h.set("dismissed", true);
+        }
+    }
+    meta_set(v, "printer-history", &Json::Arr(hist))?;
+    if remember {
+        rematch(v)?;
+    }
+    watch::bump(v)?;
+    Ok(Json::obj().with("ok", true))
+}
+
+/// How a print went that ended while Mothball wasn't connected.
+pub fn outcome(v: &Vault, key: &str, success: bool) -> DbResult<Json> {
+    let mut hist = history(v)?;
+    let h = hist.iter_mut().find(|h| h.str_of("key").as_deref() == Some(key) && h.str_of("result").as_deref() == Some("unknown")).ok_or("That print is no longer waiting for an answer")?;
+    h.set("result", if success { "success" } else { "failure" });
+    if let Some(pid) = h.str_of("projectId") {
+        if v.db.one("SELECT 1 FROM projects WHERE id=?", p![pid.as_str()])?.is_some() {
+            log_to_project(v, &pid, h)?;
+        }
     }
     meta_set(v, "printer-history", &Json::Arr(hist))?;
     watch::bump(v)?;
     Ok(Json::obj().with("ok", true))
+}
+
+/// Looks again for the project of recent prints that had none: its files may
+/// have been saved or added after the print. Returns how many found one.
+pub fn rematch(v: &Vault) -> DbResult<usize> {
+    let mut hist = history(v)?;
+    let mut n = 0;
+    for h in hist.iter_mut() {
+        let recent = h.get("endedAt").and_then(|x| x.as_i64()).is_some_and(|t| now_ms() - t < LATE_WINDOW_MS);
+        if !recent || h.str_of("projectId").is_some() || h.get("dismissed").and_then(|d| d.as_bool()) == Some(true) {
+            continue;
+        }
+        if let Some(pid) = match_project(v, &h.str_of("name").unwrap_or_default(), &h.str_of("file").unwrap_or_default())? {
+            attach(v, h, &pid)?;
+            n += 1;
+        }
+    }
+    if n > 0 {
+        meta_set(v, "printer-history", &Json::Arr(hist))?;
+        watch::bump(v)?;
+    }
+    Ok(n)
 }
 
 // ---------------------------------------------------------------- discovery
@@ -1085,7 +1260,9 @@ fn sleep_unless_stopped(stop: &AtomicBool, d: Duration) {
 }
 
 fn run_worker(mut cfg: Printer, connector: Connector, locker: Locker, stop: Arc<AtomicBool>) {
+    let job_id = format!("printer-job:{}", cfg.id);
     let mut tracker = Tracker::default();
+    locker(&mut |v: &Vault| tracker = Tracker::restore(&meta_get(v, &job_id).unwrap_or(Json::Null)));
     let mut backoff = Duration::from_secs(5);
     while !stop.load(Ordering::SeqCst) {
         set_live(&cfg.id, |l| {
@@ -1143,6 +1320,8 @@ fn session(cfg: &Printer, mut s: Box<dyn Stream>, locker: &Locker, stop: &Atomic
     let mut last_rx = Instant::now();
     let mut last_ping = Instant::now();
     let report_topic = format!("device/{}/report", cfg.serial);
+    let mut kept = tracker.state().to_string();
+    tracker.gap = true;
     loop {
         if stop.load(Ordering::SeqCst) {
             let _ = s.write_all(&[0xE0, 0]);
@@ -1171,6 +1350,8 @@ fn session(cfg: &Printer, mut s: Box<dyn Stream>, locker: &Locker, stop: &Atomic
                         l.state = "online".into();
                         l.message = None;
                         l.updated_at = now_ms();
+                        // a full status comes next; don't mix it with an old one
+                        l.report = Json::obj();
                     });
                 }
                 Packet::ConnAck(4) | Packet::ConnAck(5) => {
@@ -1191,12 +1372,19 @@ fn session(cfg: &Printer, mut s: Box<dyn Stream>, locker: &Locker, stop: &Atomic
                         l.updated_at = now_ms();
                         merged = l.report.clone();
                     });
-                    if let Some(done) = tracker.update(&merged, now_ms()) {
+                    let done = tracker.update(&merged, now_ms());
+                    let state = tracker.state();
+                    let text = state.to_string();
+                    if !done.is_empty() || text != kept {
                         locker(&mut |v: &Vault| {
-                            if let Err(e) = record(v, cfg, &done) {
-                                eprintln!("[printers] could not record print: {e}");
+                            for f in &done {
+                                if let Err(e) = record(v, cfg, f) {
+                                    eprintln!("[printers] could not record print: {e}");
+                                }
                             }
+                            let _ = meta_set(v, &format!("printer-job:{}", cfg.id), &state);
                         });
+                        kept = text;
                     }
                 }
                 _ => {}
@@ -1341,9 +1529,9 @@ mod tests {
 
         // a job: starts on slot 1, switches to slot 2; levels drop 80→74 and 50→48
         let mut t = Tracker::default();
-        assert_eq!(t.update(&ams_report("RUNNING", 80, 50, "0"), 1), None);
+        assert_eq!(t.update(&ams_report("RUNNING", 80, 50, "0"), 1), vec![]);
         t.update(&ams_report("RUNNING", 77, 50, "1"), 2);
-        let f = t.update(&ams_report("FINISH", 74, 48, "255"), 3).unwrap();
+        let f = t.update(&ams_report("FINISH", 74, 48, "255"), 3).pop().unwrap();
         let used: Vec<(String, Option<i64>)> = f.filaments.iter().map(|x| (x.str_of("brand").unwrap_or_default(), x.get("grams").and_then(|g| g.as_i64()))).collect();
         assert_eq!(used, vec![("PLA Basic".to_string(), Some(60)), ("PETG HF".to_string(), Some(20))]);
 
@@ -1352,7 +1540,7 @@ mod tests {
         let mut mid = ams_report("RUNNING", 77, 50, "0");
         mid.set("mc_percent", 40);
         late.update(&mid, 1);
-        let f = late.update(&ams_report("FINISH", 74, 50, "255"), 2).unwrap();
+        let f = late.update(&ams_report("FINISH", 74, 50, "255"), 2).pop().unwrap();
         assert_eq!(f.filaments.len(), 1);
         assert_eq!(f.filaments[0].get("grams"), None);
     }
@@ -1371,7 +1559,7 @@ mod tests {
         save(&v, &Json::obj().with("name", "X2D").with("host", "127.0.0.1:1").with("serial", "S1").with("accessCode", "x")).unwrap();
         let printer = configs(&v).unwrap().remove(0);
         // no spool levels known (non-Bambu spools): only the slicer's estimate
-        let f = Finished { key: "Dry Pods|1".into(), name: "Dry Pods".into(), file: "/data/Metadata/plate_2.gcode".into(), result: "success".into(), error: None, started_at: Some(now_ms() - 3_600_000), ended_at: now_ms(), late: false, filaments: vec![] };
+        let f = Finished { key: "Dry Pods|1".into(), name: "Dry Pods".into(), file: "/data/Metadata/plate_2.gcode".into(), result: "success".into(), error: None, started_at: Some(now_ms() - 3_600_000), ended_at: now_ms(), late: false, gap: false, filaments: vec![] };
         assert!(record(&v, &printer, &f).unwrap());
         let h = history_json(&v, 5).unwrap().as_arr().unwrap()[0].clone();
         assert_eq!(h.get("estimatedGrams").and_then(|g| g.as_f64()), Some(83.4));
@@ -1440,20 +1628,114 @@ mod tests {
     fn tracker_reports_each_job_once() {
         let mut t = Tracker::default();
         let r = |s: &str, e: i64| Json::parse(&rep(s, "Desk Cat_plate_1", 50, 1_790_000_000, e)).unwrap().get("print").unwrap().clone();
-        assert_eq!(t.update(&r("RUNNING", 0), 1), None);
-        let f = t.update(&r("FINISH", 0), 2).unwrap();
+        assert_eq!(t.update(&r("RUNNING", 0), 1), vec![]);
+        let f = t.update(&r("FINISH", 0), 2).pop().unwrap();
         assert_eq!((f.result.as_str(), f.late, f.started_at), ("success", false, Some(1_790_000_000_000)));
-        assert_eq!(t.update(&r("FINISH", 0), 3), None, "repeated reports of the same finish are not new jobs");
+        assert_eq!(t.update(&r("FINISH", 0), 3), vec![], "repeated reports of the same finish are not new jobs");
         let mut t2 = Tracker::default();
-        let f = t2.update(&r("FAILED", 0x0300_4000), 5).unwrap();
+        let f = t2.update(&r("FAILED", 0x0300_4000), 5).pop().unwrap();
         assert_eq!((f.result.as_str(), f.error.as_deref(), f.late), ("failure", Some("0300-4000"), true));
         let mut t3 = Tracker::default();
         t3.update(&r("RUNNING", 0), 1);
-        assert_eq!(t3.update(&r("IDLE", 0), 2).unwrap().result, "stopped");
+        assert_eq!(t3.update(&r("IDLE", 0), 2).pop().unwrap().result, "stopped");
         assert_eq!(norm("Desk Cat_plate_12"), "desk cat");
         assert_eq!(utc_date(0), "1970-01-01");
         assert_eq!(utc_date(1_793_577_600_000), "2026-11-02");
         assert_eq!(utc_date(1_709_164_800_000), "2024-02-29");
+    }
+
+    #[test]
+    fn a_job_that_ended_unseen_is_never_credited_with_another_ones_result() {
+        let r = |s: &str, n: &str, start: i64| Json::parse(&rep(s, n, 50, start, 0)).unwrap().get("print").unwrap().clone();
+        let short = |f: &[Finished]| f.iter().map(|x| format!("{} {}", x.name, x.result)).collect::<Vec<_>>();
+        // lost the connection during A; B finished meanwhile
+        let mut t = Tracker::default();
+        t.update(&r("RUNNING", "A", 1_790_000_000), 1);
+        t.gap = true;
+        assert_eq!(short(&t.update(&r("FINISH", "B", 1_790_009_000), 2)), ["A unknown", "B success"]);
+        assert_eq!(t.update(&r("FINISH", "B", 1_790_009_000), 3), vec![]);
+        // B still running
+        let mut t = Tracker::default();
+        t.update(&r("RUNNING", "A", 1_790_000_000), 1);
+        t.gap = true;
+        assert_eq!(short(&t.update(&r("RUNNING", "B", 1_790_009_000), 2)), ["A unknown"]);
+        assert_eq!(short(&t.update(&r("FINISH", "B", 1_790_009_000), 3)), ["B success"]);
+        // printer idle again: finished or stopped, nobody saw
+        let mut t = Tracker::default();
+        t.update(&r("RUNNING", "A", 1_790_000_000), 1);
+        t.gap = true;
+        assert_eq!(t.update(&Json::parse(r#"{"gcode_state":"FINISH"}"#).unwrap(), 2), vec![], "waits for the whole status");
+        assert_eq!(short(&t.update(&r("IDLE", "", 0), 2)), ["A unknown"]);
+        // the same job finished during the gap, also across a restart of the app
+        let mut t = Tracker::default();
+        t.update(&r("RUNNING", "A", 1_790_000_000), 1);
+        let mut t = Tracker::restore(&Json::parse(&t.state().to_string()).unwrap());
+        let f = t.update(&r("FINISH", "A", 1_790_000_000), 2);
+        assert_eq!(short(&f), ["A success"]);
+        assert!(f[0].gap && !f[0].late);
+    }
+
+    #[test]
+    fn copies_on_a_printer_that_gives_no_start_time_all_count() {
+        let r = |s: &str| Json::parse(&rep(s, "Coin", 50, 0, 0)).unwrap().get("print").unwrap().clone();
+        let mut t = Tracker::default();
+        let mut keys = std::collections::HashSet::new();
+        for i in 0..3 {
+            t.update(&r("RUNNING"), i * 100);
+            t.update(&r("RUNNING"), i * 100 + 50);
+            let f = t.update(&r("FINISH"), i * 100 + 90);
+            assert_eq!(f.len(), 1);
+            keys.insert(f[0].key.clone());
+        }
+        assert_eq!(keys.len(), 3);
+    }
+
+    #[test]
+    fn a_print_can_be_moved_answered_and_found_later() {
+        let (t, v) = crate::testutil::vault();
+        let project = |name: &str, files: &[&str]| {
+            let d = t.0.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            for f in files {
+                std::fs::write(d.join(f), b"solid x").unwrap();
+            }
+            let pid = crate::api::dispatch(&v, "projects.create", &Json::obj().with("name", name).with("category", "3d-printing").with("linkPath", d.to_string_lossy().to_string())).unwrap().str_of("id").unwrap();
+            crate::files::scan_shared(&|f: &mut dyn FnMut(&Vault)| f(&v), &pid, false).unwrap();
+            pid
+        };
+        let done = |pid: &str| crate::prints::summaries(&v).unwrap().get(pid).and_then(|x| x.get("done")).and_then(|x| x.as_i64()).unwrap_or(0);
+        let log = |pid: &str| crate::projects::get(&v, pid).unwrap().get("module").and_then(|m| m.get("printLog")).and_then(|l| l.as_arr()).map(|l| l.len()).unwrap_or(0);
+        let lamp = project("Lamp", &["shade.stl"]);
+        save(&v, &Json::obj().with("name", "X2D").with("host", "127.0.0.1:1").with("serial", "S1").with("accessCode", "x")).unwrap();
+        let printer = configs(&v).unwrap().remove(0);
+        let f = |name: &str, result: &str| Finished { key: format!("{name}|1"), name: name.into(), file: String::new(), result: result.into(), error: None, started_at: Some(now_ms() - 600_000), ended_at: now_ms(), late: false, gap: false, filaments: vec![] };
+
+        record(&v, &printer, &f("shade", "success")).unwrap();
+        assert_eq!((done(&lamp), log(&lamp)), (1, 1));
+        // it was for another lamp: moved, and no longer counted here
+        let other = project("Other Lamp", &["foot.stl"]);
+        assign(&v, "shade|1", Some(&other), false).unwrap();
+        assert_eq!((done(&lamp), log(&lamp), log(&other)), (0, 0, 1));
+
+        // ended unseen: only logged and counted once answered
+        record(&v, &printer, &f("foot", "unknown")).unwrap();
+        assert_eq!((done(&other), log(&other)), (0, 1));
+        outcome(&v, "foot|1", true).unwrap();
+        assert_eq!((done(&other), log(&other)), (1, 2));
+        assert!(outcome(&v, "foot|1", true).is_err());
+
+        // printed before its project was in Mothball: suggested nothing, then found
+        record(&v, &printer, &f("rocket", "success")).unwrap();
+        let find = |key: &str| history_json(&v, 50).unwrap().as_arr().unwrap().iter().find(|h| h.str_of("key").as_deref() == Some(key)).unwrap().clone();
+        assert_eq!(find("rocket|1").str_of("suggestId"), None);
+        let rocket = project("Space", &["rocket.stl"]);
+        assert_eq!(find("rocket|1").str_of("projectId").as_deref(), Some(rocket.as_str()));
+        assert_eq!((done(&rocket), log(&rocket)), (1, 1));
+
+        // no sure match: a suggestion, nothing logged
+        record(&v, &printer, &f("rocket v2 final", "success")).unwrap();
+        assert_eq!(find("rocket v2 final|1").str_of("suggestName").as_deref(), Some("Space"));
+        assert_eq!(log(&rocket), 1);
     }
 
     #[test]
@@ -1503,12 +1785,12 @@ mod tests {
         // a job whose name matches no file stays unassigned until assigned
         let vg = v.lock().unwrap();
         let printer = configs(&vg).unwrap().remove(0);
-        let f = Finished { key: "Benchy|1".into(), name: "Benchy".into(), file: String::new(), result: "failure".into(), error: Some("0300-4000".into()), started_at: Some(now_ms() - 600_000), ended_at: now_ms(), late: false, filaments: vec![] };
+        let f = Finished { key: "Benchy|1".into(), name: "Benchy".into(), file: String::new(), result: "failure".into(), error: Some("0300-4000".into()), started_at: Some(now_ms() - 600_000), ended_at: now_ms(), late: false, gap: false, filaments: vec![] };
         assert!(record(&vg, &printer, &f).unwrap());
         assert!(!record(&vg, &printer, &f).unwrap(), "same job again is ignored");
         assert_eq!(history_json(&vg, 10).unwrap().as_arr().unwrap()[0].get("projectId"), None);
         assign(&vg, "Benchy|1", Some(&pid), true).unwrap();
-        assert_eq!(match_project(&vg, "benchy_plate_3").unwrap().as_deref(), Some(pid.as_str()), "remembered for next time");
+        assert_eq!(match_project(&vg, "benchy_plate_3", "").unwrap().as_deref(), Some(pid.as_str()), "remembered for next time");
         let p = crate::api::dispatch(&vg, "projects.get", &Json::obj().with("id", pid.as_str())).unwrap();
         let log = p.get("module").unwrap().get("printLog").unwrap().as_arr().unwrap().clone();
         assert!(log[0].str_of("notes").unwrap().contains("error 0300-4000"));

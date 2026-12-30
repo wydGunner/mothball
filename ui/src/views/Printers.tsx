@@ -16,8 +16,10 @@ export interface PrinterStatus {
 }
 export interface Spool { key?: string; slot?: string; type?: string; brand?: string; color?: string; remain?: number; weight?: number; active?: boolean; grams?: number }
 export interface PrintRecord {
-  key: string; printerId: string; printer: string; name: string; file: string; result: 'success' | 'failure' | 'stopped';
+  key: string; printerId: string; printer: string; name: string; file: string; result: 'success' | 'failure' | 'stopped' | 'unknown';
   error?: string; startedAt?: number; endedAt: number; minutes?: number; projectId?: string; projectName?: string;
+  /** no sure match, but its name has this project's in it */
+  suggestId?: string; suggestName?: string;
   filaments?: Spool[]; grams?: number; estimatedGrams?: number; estimatedFilaments?: Spool[];
 }
 
@@ -90,7 +92,7 @@ export function PrinterButton({ printers, unassigned, on, onClick }: { printers:
   if (!printers?.length) return null;
   const busy = printers.find((p) => p.state === 'online' && ACTIVE.has(p.stage || ''));
   const bad = printers.some((p) => p.state === 'error' || (p.state === 'online' && p.stage === 'failed'));
-  const title = printers.map((p) => `${p.name}: ${printerLine(p)}`).join('\n') + (unassigned ? `\n${unassigned} print${unassigned === 1 ? '' : 's'} not matched to a project` : '');
+  const title = printers.map((p) => `${p.name}: ${printerLine(p)}`).join('\n') + (unassigned ? `\n${unassigned} print${unassigned === 1 ? ' needs' : 's need'} a project or an answer` : '');
   return (
     <button className={cx('btn dash-pop printer-pop', busy ? '' : 'icon', on && 'on', bad && 'alert')} title={title} aria-label="Printers" onClick={onClick}>
       <LuPrinter />
@@ -101,7 +103,7 @@ export function PrinterButton({ printers, unassigned, on, onClick }: { printers:
 }
 
 function ResultIcon({ r }: { r: PrintRecord['result'] }) {
-  return r === 'success' ? <LuCircleCheck color="var(--ok)" /> : r === 'stopped' ? <LuCircleSlash color="var(--fg2)" /> : <LuCircleX color="var(--bad)" />;
+  return r === 'success' ? <LuCircleCheck color="var(--ok)" /> : r === 'stopped' || r === 'unknown' ? <LuCircleSlash color="var(--fg2)" /> : <LuCircleX color="var(--bad)" />;
 }
 
 /** Drawer body: live status per printer, then recent prints (with Assign for unmatched ones). */
@@ -138,31 +140,41 @@ function PrintRow({ h, onChanged, nav }: { h: PrintRecord; onChanged: () => void
     const all = await call<Project[]>('projects.list');
     const sorted = [...all].sort((a, b) => Number(b.category === '3d-printing') - Number(a.category === '3d-printing') || a.name.localeCompare(b.name));
     setProjects(sorted);
-    setPick(sorted[0]?.id || '');
+    setPick(h.projectId || h.suggestId || sorted[0]?.id || '');
+    setRemember(!h.projectId);
     setAssigning(true);
   };
-  const what = h.result === 'success' ? 'Printed' : h.result === 'stopped' ? 'Stopped' : 'Failed';
+  const what = h.result === 'success' ? 'Printed' : h.result === 'stopped' ? 'Stopped' : h.result === 'unknown' ? 'Ended while Mothball was not connected' : 'Failed';
+  const send = async (cmd: string, a: Record<string, unknown>) => { if (await act(() => call(cmd, { key: h.key, ...a }))) { setAssigning(false); onChanged(); } };
   return (
     <div className="print-row">
       <div className="row" style={{ gap: 8 }}>
         <ResultIcon r={h.result} />
-        <span className="grow" style={{ minWidth: 0 }}><b>{h.name || 'Untitled job'}</b> <span className="small dim">{what}{h.error ? ` · error ${h.error}` : ''}{h.minutes ? ` · ${fmtMin(h.minutes)}` : ''}{printGrams(h) ? ` · ${printGrams(h)}` : ''}</span></span>
+        <span className="grow" style={{ minWidth: 0 }}><b>{h.name || 'Untitled job'}</b> <span className="small dim">{what}{h.error ? ` · error ${h.error}` : ''}{h.minutes ? ` · ${fmtMin(h.minutes)}` : ''}{h.result !== 'unknown' && printGrams(h) ? ` · ${printGrams(h)}` : ''}</span></span>
         <span className="small dim" title={h.printer}>{when(h.endedAt)}</span>
       </div>
-      {!!(h.filaments?.length || h.estimatedFilaments?.length) && <div className="spools" style={{ paddingLeft: 24, marginTop: 4 }}>{(h.filaments?.length ? h.filaments : h.estimatedFilaments!).map((f, i) => <SpoolChip key={i} s={f} />)}</div>}
+      {h.result !== 'unknown' && !!(h.filaments?.length || h.estimatedFilaments?.length) && <div className="spools" style={{ paddingLeft: 24, marginTop: 4 }}>{(h.filaments?.length ? h.filaments : h.estimatedFilaments!).map((f, i) => <SpoolChip key={i} s={f} />)}</div>}
       <div className="row small" style={{ gap: 8, marginTop: 3, paddingLeft: 24 }}>
-        {h.projectId
-          ? <a href="#" onClick={(e) => { e.preventDefault(); nav.go({ view: 'project', id: h.projectId! }); }}>{h.projectName}</a>
-          : !assigning && <><span className="dim">No project matched.</span><button className="btn sm" onClick={open}>Assign…</button>
-            <button className="btn ghost sm" title="Hide this print" onClick={async () => { if (await act(() => call('printers.assign', { key: h.key }))) onChanged(); }}>Dismiss</button></>}
+        {assigning ? null : h.projectId
+          ? <><a href="#" onClick={(e) => { e.preventDefault(); nav.go({ view: 'project', id: h.projectId! }); }}>{h.projectName}</a><button className="btn ghost sm" title="It was for another project" onClick={open}>Move…</button></>
+          : <><span className="dim" style={{ whiteSpace: 'nowrap' }}>No match</span>
+            {h.suggestId && <button className="btn sm" title={`Its name looks like ${h.suggestName}. Later prints called "${h.name}" go there too.`} onClick={() => send('printers.assign', { projectId: h.suggestId, remember: true })}>Add to {h.suggestName}</button>}
+            <button className={cx('btn sm', h.suggestId && 'ghost')} onClick={open}>{h.suggestId ? 'Other…' : 'Assign…'}</button>
+            <button className="btn ghost sm" title="Hide this print" onClick={() => send('printers.assign', {})}>Dismiss</button></>}
       </div>
+      {h.result === 'unknown' && !assigning && <div className="row small" style={{ gap: 8, marginTop: 4, paddingLeft: 24 }}>
+        <span className="dim">Did it print?</span>
+        <button className="btn sm" onClick={() => send('printers.outcome', { success: true })}>It printed</button>
+        <button className="btn ghost sm" onClick={() => send('printers.outcome', { success: false })}>It failed</button>
+      </div>}
       {assigning && (
         <div className="row small" style={{ gap: 6, marginTop: 6, paddingLeft: 24, flexWrap: 'wrap' }}>
           <select className="input" style={{ width: 'auto', maxWidth: 220 }} value={pick} onChange={(e) => setPick(e.target.value)} aria-label="Project">
             {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            {h.projectId && <option value="">No project, hide it</option>}
           </select>
-          <label className="row" style={{ gap: 4 }} title={`Later prints named "${h.name}" go to this project automatically`}><input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember for "{h.name}"</label>
-          <button className="btn primary sm" disabled={!pick} onClick={async () => { if (await act(() => call('printers.assign', { key: h.key, projectId: pick, remember }))) { setAssigning(false); onChanged(); } }}>Assign</button>
+          {pick && <label className="row" style={{ gap: 4 }} title={`Later prints named "${h.name}" go to this project automatically`}><input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Remember for "{h.name}"</label>}
+          <button className="btn primary sm" disabled={h.projectId ? pick === h.projectId : !pick} onClick={() => send('printers.assign', pick ? { projectId: pick, remember } : {})}>{h.projectId ? 'Move' : 'Assign'}</button>
           <button className="btn ghost sm" onClick={() => setAssigning(false)}>Cancel</button>
         </div>
       )}
