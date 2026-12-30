@@ -410,3 +410,11 @@ A name that only looks like a project's is offered as **Add to ...**, never used
 
 * `drive/runs.rs` is one long subject and still about 760 lines.
 * `scripts/ui-smoke.mjs` is one long script whose steps build on each other. That's for phase 7.
+
+### Found on the way
+
+The stress test on Windows (seed 2, round 589) found an older bug: after a file
+was renamed only by case, and another file had the same content, **Undo these
+changes** took the renamed file for the one that was there before. Removing it was
+refused with an error, but undoing a change could have written older content over
+it. The plan now also checks that the file's own record is present (`undo.rs`).

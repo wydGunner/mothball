@@ -49,15 +49,18 @@ fn plan_items(v: &Vault, entry_id: &str) -> DbResult<(Json, Vec<Item>)> {
         };
         let disk = safe_join(&root, &f.s("rel_path")).ok();
         let cur = disk.as_ref().filter(|p| p.is_file()).and_then(|p| sha256_file(p).ok());
+        // On Windows "PLATE.BIN" also finds "plate.bin", which may be another file
+        // by now. What this entry is about is only there if its record says so.
+        let own = cur.clone().filter(|_| f.s("state") == "present");
         let version_with = |sha: &str| -> DbResult<Option<String>> {
             Ok(v.db.one("SELECT id FROM file_versions WHERE file_id=? AND sha256=? ORDER BY created_at DESC LIMIT 1", p![fid.as_str(), sha])?.map(|r| r.s("id")))
         };
         match kind.as_str() {
             "modified" => {
                 let (from, to) = (c.str_of("from").unwrap_or_default(), c.str_of("to").unwrap_or_default());
-                if cur.is_none() {
+                if own.is_none() {
                     it.reason = "Not on disk now".into();
-                } else if cur.as_deref() != Some(to.as_str()) {
+                } else if own.as_deref() != Some(to.as_str()) {
                     it.reason = "Changed again since; check its History".into();
                 } else if from.is_empty() {
                     it.reason = "What it looked like before wasn't recorded".into();
@@ -70,9 +73,9 @@ fn plan_items(v: &Vault, entry_id: &str) -> DbResult<(Json, Vec<Item>)> {
             }
             "added" => {
                 let added = v.db.one("SELECT sha256 FROM file_events WHERE file_id=? AND kind='added' ORDER BY at DESC, rowid DESC LIMIT 1", p![fid.as_str()])?.and_then(|r| r.os("sha256"));
-                if cur.is_none() {
+                if own.is_none() {
                     it.reason = "Already gone".into();
-                } else if added.is_some() && cur != added {
+                } else if added.is_some() && own != added {
                     it.reason = "Changed since it was added; check its History".into();
                 } else {
                     it.action = "remove";
@@ -183,6 +186,26 @@ pub fn apply_only(v: &Vault, entry_id: &str, only: Option<Vec<String>>) -> DbRes
 mod tests {
     use crate::json::Json;
     use crate::p;
+
+    /// On Windows a missing file's name can lead to another file whose name only
+    /// differs by case. Same situation here: something on disk, record missing.
+    #[test]
+    fn a_file_that_only_shares_the_name_is_left_alone() {
+        let (t, v) = crate::testutil::vault();
+        let d = t.0.join("Clock");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("face.txt"), "v1").unwrap();
+        let pid = crate::api::dispatch(&v, "projects.create", &Json::obj().with("name", "Clock").with("linkPath", d.to_string_lossy().to_string())).unwrap().str_of("id").unwrap();
+        crate::files::scan(&v, &pid).unwrap();
+        std::fs::write(d.join("face.txt"), "version 2").unwrap();
+        std::fs::write(d.join("plate.txt"), "plate").unwrap();
+        crate::files::scan(&v, &pid).unwrap();
+        let eid = crate::timeline::list(&v, &pid, 5, None).unwrap().as_arr().unwrap().iter().find(|e| e.str_of("summary").unwrap_or_default().starts_with("File changes detected")).unwrap().str_of("id").unwrap();
+        let actions = || super::plan(&v, &eid).unwrap().get("items").unwrap().as_arr().unwrap().iter().map(|i| i.str_of("action").unwrap()).collect::<Vec<_>>();
+        assert_eq!(actions(), ["restore", "remove"]);
+        v.db.exec("UPDATE files SET state='missing'", p![]).unwrap();
+        assert_eq!(actions(), ["skip", "skip"]);
+    }
 
     /// User request: "restore these files" on a File changes detected entry.
     #[test]
