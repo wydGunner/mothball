@@ -9,8 +9,8 @@ only what is confirmed, and records what was tested and what is still open.
 |---|-------|-------|
 | 1 | Backup reliability and retention | **Done**, released in 0.16.0 |
 | 2 | Backup verification and restore safety | **Done**, released in 0.16.1 |
-| 3 | File change detection and deep scanning | **Done**, not released yet |
-| 4 | Performance and scalability | **Done**, not released yet |
+| 3 | File change detection and deep scanning | **Done**, released in 0.17.0 |
+| 4 | Performance and scalability | **Done**, released in 0.17.0 |
 | 5 | Bambu Lab printer matching | Started: jobs from named plates now find their project (see `prints.rs`). Not tried with a real Bambu Studio file yet |
 | 6 | Code maintainability and refactoring | Not started |
 | 7 | Comprehensive regression and stress testing | Not started |
