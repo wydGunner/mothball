@@ -89,13 +89,19 @@ const errors = [];
 page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
 page.on('console', (m) => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
 let n = 0;
+// the browser sometimes can't take a picture; the pictures are for looking at, not a check
+const picture = async (file) => {
+  for (let i = 0; i < 3; i++) {
+    try { await page.screenshot({ path: join(shots, file) }); return; } catch (e) { console.log(`(no picture ${file}: ${String(e.message).split('\n')[0]})`); await page.waitForTimeout(500); }
+  }
+};
 const step = async (name, fn) => {
   process.stdout.write(`• ${name} … `);
-  try { await fn(); console.log('ok'); if (shots) await page.screenshot({ path: join(shots, `${String(++n).padStart(2, '0')}-${name.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}.png`) }); }
+  try { await fn(); console.log('ok'); if (shots) await picture(`${String(++n).padStart(2, '0')}-${name.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}.png`); }
   catch (e) { console.log('FAILED'); console.error(e); console.error(errors.join('\n'));
     // CI artifacts are not always reachable, so put what was on screen into the log too
     try { console.error('--- page text at failure ---\n' + (await page.locator('main, body').first().innerText({ timeout: 2000 })).slice(0, 4000)); } catch {}
-    if (shots) await page.screenshot({ path: join(shots, 'FAILED.png') }); await browser.close(); srv.kill(); process.exit(1); }
+    if (shots) await picture('FAILED.png'); await browser.close(); srv.kill(); process.exit(1); }
 };
 const api = (cmd, args = {}) => page.evaluate(async ([c, a]) => (await (await fetch('/api/' + c, { method: 'POST', body: JSON.stringify(a) })).json()), [cmd, args]);
 const toastGone = async () => { while (await page.locator('.toast button').count()) await page.locator('.toast button').first().click(); };
@@ -416,8 +422,9 @@ await step('Git history for the file', async () => {
 
 await step('Rename + move keeps documentation', async () => {
   mkdirSync(join(omen, 'scripts/weapons'), { recursive: true });
-  renameSync(join(omen, 'scripts/mp/weapon_tuner.gsc'), join(omen, 'scripts/weapons/tuner.gsc'));
   await toastGone();
+  // right before the click: the background watcher may find it first otherwise
+  renameSync(join(omen, 'scripts/mp/weapon_tuner.gsc'), join(omen, 'scripts/weapons/tuner.gsc'));
   await page.getByRole('button', { name: 'Rescan' }).click();
   await page.locator('.toast').filter({ hasText: '1 moved/renamed' }).waitFor();
   await page.locator('.filerow').filter({ hasText: 'tuner.gsc' }).filter({ hasText: 'Handles weapon-specific' }).click();
