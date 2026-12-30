@@ -334,7 +334,7 @@ const CAT: Record<string, { icon: ReactNode }> = {
   '3d-art': { icon: <LuCuboid /> },
   cad: { icon: <LuDraftingCompass /> },
 };
-export function ProjectIcon({ category, icon, color, size = 38 }: { category: string; icon?: string; color?: string; size?: number }) {
+export function ProjectIcon({ category, icon, size = 38 }: { category: string; icon?: string; color?: string; size?: number }) {
   const c = CAT[category] || CAT.general;
   return (
     <div className={'picon ' + ({ software: 'c1', game: 'c3', addon: 'c3', '3d-printing': 'c1', '3d-art': 'c1', cad: 'c2', video: 'c3', motion: 'c3', design: 'c1', electronics: 'c2', creative: 'c3', documents: 'c2' }[category] || 'c2')} style={{ width: size, height: size, fontSize: size * 0.47, borderRadius: Math.max(5, size * 0.24) }}>

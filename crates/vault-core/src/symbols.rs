@@ -109,7 +109,7 @@ fn strip_lua(src: &str) -> String {
         (b.get(j) == Some(&'[')).then_some(j - i - 1)
     };
     let skip_long = |out: &mut String, mut i: usize, eq: usize| -> usize {
-        let close: Vec<char> = std::iter::once(']').chain(std::iter::repeat('=').take(eq)).chain(std::iter::once(']')).collect();
+        let close: Vec<char> = std::iter::once(']').chain(std::iter::repeat_n('=', eq)).chain(std::iter::once(']')).collect();
         while i < b.len() {
             if b[i..].starts_with(&close) {
                 for _ in 0..close.len() {

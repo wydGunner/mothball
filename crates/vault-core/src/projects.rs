@@ -235,14 +235,6 @@ pub fn set_tags(v: &Vault, et: &str, id: &str, tags: &[String]) -> DbResult<()> 
     })
 }
 
-pub fn all_tags(v: &Vault) -> DbResult<Json> {
-    let rows = v.db.query(
-        "SELECT t.name, count(e.tag_id) AS uses FROM tags t LEFT JOIN entity_tags e ON e.tag_id=t.id GROUP BY t.id ORDER BY t.name",
-        p![],
-    )?;
-    Ok(Json::Arr(rows.iter().map(|r| Json::obj().with("name", r.s("name")).with("uses", r.i("uses"))).collect()))
-}
-
 fn row_json(v: &Vault, r: &Row) -> DbResult<Json> {
     let id = r.s("id");
     let stats = v.db.one(

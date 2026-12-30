@@ -12,7 +12,7 @@ only what is confirmed, and records what was tested and what is still open.
 | 3 | File change detection and deep scanning | **Done**, released in 0.17.0 |
 | 4 | Performance and scalability | **Done**, released in 0.17.0 |
 | 5 | Bambu Lab printer matching | **Done**, not released yet. Not tried with a real printer or Bambu Studio file |
-| 6 | Code maintainability and refactoring | Not started |
+| 6 | Code maintainability and refactoring | **Done**, not released yet. No change in behaviour |
 | 7 | Comprehensive regression and stress testing | Not started |
 | 8 | Documentation and GitHub presentation | Not started |
 
@@ -392,3 +392,21 @@ A name that only looks like a project's is offered as **Add to ...**, never used
   duration is shown.
 * **Two files with the same name in two 3D printing projects** still match
   neither. The print waits to be assigned.
+
+---
+
+## Phase 6: Code maintainability
+
+* `files.rs` (3,121 lines), `drive.rs` (2,648) and `printers.rs` (1,804) are split
+  into parts by subject, tests in their own files. Compared line by line with the
+  old files: apart from lint fixes and removed code, lines only moved.
+* The three biggest screens are split the same way, without circular imports for the shared pieces.
+* Five commands nothing used are gone: `tags.list`, `files.duplicates`,
+  `files.activity`, `profiles.groups`, `links.for`.
+* Lint warnings in `vault-core` are fixed, and the type check now fails on unused
+  code in the UI.
+
+### Remaining concerns
+
+* `drive/runs.rs` is one long subject and still about 760 lines.
+* `scripts/ui-smoke.mjs` is one long script whose steps build on each other. That's for phase 7.

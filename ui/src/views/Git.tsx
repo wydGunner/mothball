@@ -133,7 +133,6 @@ function githubWebUrl(remote?: string): string | null {
 function SyncPanel({ ctx, info, status, onChanged }: { ctx: ProjectCtx; info: any; status: any[]; onChanged: () => void }) {
   const pid = ctx.project.id;
   const act = useAction();
-  const toast = useToast();
   const identity = useLoad(() => call<{ name: string; email: string }>('git.identity', { projectId: pid }), [pid]);
   const gh = useLoad(() => (info.remote ? Promise.resolve(null) : call<any>('git.ghStatus', { projectId: pid })), [pid, info.remote]);
   const [msg, setMsg] = useState('');

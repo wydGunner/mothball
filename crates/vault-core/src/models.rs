@@ -367,7 +367,7 @@ fn simplify(tris: &[f32], mn: [f32; 3], mx: [f32; 3], cap: usize) -> Vec<f32> {
         let q = |v: f32, i: usize| ((v - mn[i]) / cell).round() as i32;
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for t in tris.chunks_exact(9) {
+        for t in tris.as_chunks::<9>().0 {
             let k: [(i32, i32, i32); 3] = [
                 (q(t[0], 0), q(t[1], 1), q(t[2], 2)),
                 (q(t[3], 0), q(t[4], 1), q(t[5], 2)),

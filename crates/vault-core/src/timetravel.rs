@@ -214,12 +214,11 @@ pub fn go(v: &Vault, pid: &str, entry: &str) -> DbResult<Json> {
             continue;
         };
         // only remove what is safely saved (in "now", or written by us)
-        if now_files.get(&rel) == Some(&disk) || written.get(&rel) == Some(&disk) {
-            if std::fs::remove_file(&path).is_ok() {
+        if (now_files.get(&rel) == Some(&disk) || written.get(&rel) == Some(&disk))
+            && std::fs::remove_file(&path).is_ok() {
                 removed += 1;
                 written.remove(&rel);
             }
-        }
     }
     let mut unavailable = Vec::new();
     let mut errors = Vec::new();
@@ -324,7 +323,7 @@ pub fn back(v: &Vault, pid: &str) -> DbResult<Json> {
     let in_now: HashSet<&str> = now_files.iter().map(|x| x.0.as_str()).collect();
     // removals first (see go): files a jump put back that aren't part of now (their edits were saved above)
     if let Some(Json::Obj(w)) = st.get("written") {
-        for (rel, _) in w {
+        for rel in w.keys() {
             if !in_now.contains(rel.as_str()) {
                 if let Ok(path) = safe_join(&root, rel) {
                     let _ = std::fs::remove_file(path);

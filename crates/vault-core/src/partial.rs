@@ -203,7 +203,7 @@ pub fn undo(before: &str, after: &str, current: &str, chosen: &[usize]) -> Resul
             State::Unclear => return Err(format!("Part {} only adds or removes a line identical to the one next to it, and the file has changed since, so Mothball can't tell whether it's already undone. Change that line by hand.", k + 1)),
         }
     }
-    todo.sort_by(|x, y| y.0.cmp(&x.0)); // from the bottom up: earlier positions stay valid
+    todo.sort_by_key(|x| std::cmp::Reverse(x.0)); // from the bottom up: earlier positions stay valid
     todo.dedup_by_key(|x| x.0);
     // the file's own line ending
     // (one with no line endings yet, like an emptied file, goes by `before`)

@@ -110,7 +110,6 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "projects.relink" => projects::relink(v, &s(a, "id")?, &PathBuf::from(s(a, "path")?)),
         "projects.remove" => projects::remove(v, &s(a, "id")?, a.get("deleteManagedFiles").and_then(|x| x.as_bool()).unwrap_or(false)),
         "projects.statuses" => projects::statuses(v),
-        "tags.list" => projects::all_tags(v),
 
         // files
         "files.list" => files::list(v, &s(a, "projectId")?, a),
@@ -174,9 +173,7 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "projects.ignoreSuggestions" => projects::ignore_suggestions(v, &s(a, "id")?),
         "projects.declineIgnoreSuggestions" => projects::decline_ignore_suggestions(v, &s(a, "id")?, &strs(a, "rules")).and_then(|_| ok()),
         "files.markReviewed" => files::mark_reviewed(v, &strs(a, "ids")).and_then(|_| ok()),
-        "files.duplicates" => files::duplicates(v, &s(a, "projectId")?),
         "files.groups" => files::groups(v, &s(a, "projectId")?),
-        "profiles.groups" => Ok(profiles::groups_json(&s(a, "category")?)),
         "projects.dashboard" => projects::dashboard(v, a.get("limit").and_then(|x| x.as_i64()).unwrap_or(8)),
         "time.summary" => time::summary(v, os(a, "projectId").as_deref(), a.get("since").and_then(|x| x.as_i64()).unwrap_or(0)),
         "time.start" => time::start(v, &s(a, "projectId")?, &os(a, "note").unwrap_or_default()),
@@ -283,7 +280,6 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "versions.stats" => versions::stats(v, os(a, "projectId").as_deref()),
         "versions.policy" => versions::policy_json(v, &s(a, "projectId")?),
         "versions.setPolicy" => versions::set_policy(v, &s(a, "projectId")?, a.get("policy").unwrap_or(&Json::obj())),
-        "files.activity" => files::recent_activity(v, &s(a, "projectId")?, a.get("limit").and_then(|x| x.as_i64()).unwrap_or(50)),
 
         // notes & links
         "notes.tree" => knowledge::tree(v, &s(a, "projectId")?),
@@ -296,7 +292,6 @@ pub fn dispatch(v: &Vault, cmd: &str, a: &Json) -> DbResult<Json> {
         "notes.revisions" => knowledge::revisions(v, &s(a, "id")?),
         "links.add" => knowledge::link(v, &s(a, "aType")?, &s(a, "aId")?, &s(a, "bType")?, &s(a, "bId")?, &os(a, "label").unwrap_or_default()),
         "links.remove" => knowledge::unlink(v, &s(a, "linkId")?).and_then(|_| ok()),
-        "links.for" => knowledge::links_for(v, &s(a, "type")?, &s(a, "id")?),
 
         // tasks
         "tasks.list" => tasks::list(v, &s(a, "projectId")?),

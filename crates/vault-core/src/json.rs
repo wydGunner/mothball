@@ -63,6 +63,7 @@ impl Json {
         self.get(k).and_then(|v| v.as_str()).map(|s| s.to_string())
     }
 
+    #[allow(clippy::inherent_to_string)]
     pub fn to_string(&self) -> String {
         let mut s = String::new();
         self.write(&mut s);

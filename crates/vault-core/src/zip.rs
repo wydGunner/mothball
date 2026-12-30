@@ -340,7 +340,7 @@ pub fn zip_dir(dir: &Path, dest: &Path) -> Result<u64, String> {
     if !walk.errors.is_empty() {
         return Err(format!("could not read: {}", walk.errors.join("; ")));
     }
-    let mut files: Vec<String> = walk.files.iter().map(|(r, _)| r.clone()).collect();
+    let mut files: Vec<String> = walk.files.keys().cloned().collect();
     files.sort();
     let tmp = dest.with_extension("zip.partial");
     let res = (|| -> Result<u64, String> {

@@ -10,6 +10,7 @@
 //!   * the category's key binary files (3MF/STL/Blend… for 3D printing)
 //!     up to `keyMaxMb` (default 150 MB) — on by default for 3D printing and
 //!     electronics
+//!
 //! Any file can also be saved manually. Restoring always saves the current
 //! content as a version first, so a restore can itself be undone.
 
@@ -146,6 +147,7 @@ fn add_version(v: &Vault, f: &Row, root: &Path, reason: &str, note: &str) -> DbR
 /// Records a version event. Contents must already be in the object store.
 /// Every event gets its own row (and metadata), even when its content is
 /// identical to an earlier version — only the bytes are deduplicated.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_version(v: &Vault, f: &Row, sha: &str, size: i64, reason: &str, note: &str, name: &str, tags: &str) -> DbResult<String> {
     let id = new_id();
     let now = now_ms();
@@ -653,6 +655,7 @@ pub struct SmartSave<'a> {
 /// Editor save with optional named backups:
 ///  * backup_before — preserves the content that is on disk *before* this save
 ///  * backup_after  — keeps a named copy of the *new* content being saved
+///
 /// Both refuse to proceed if the file changed on disk since it was opened.
 pub fn smart_save(v: &Vault, file_id: &str, text: &str, expected_sha: &str, eol: &str, bom: bool, o: &SmartSave) -> DbResult<Json> {
     let f = v.db.one("SELECT * FROM files WHERE id=?", p![file_id])?.ok_or("File not found")?;
@@ -850,7 +853,7 @@ pub fn set_storage_root(v: &Vault, new_root: &Path) -> DbResult<Json> {
             continue;
         }
         let w = files::walk(&src, &files::Ignore::parse(""));
-        for (rel, _) in &w.files {
+        for rel in w.files.keys() {
             let from = safe_join(&src, rel)?;
             let to = safe_join(&new_canon.join(sub), rel)?;
             if to.exists() {
@@ -987,7 +990,7 @@ mod tests {
         // searchable by description and tags
         let hits = crate::search::search(&v, "instashoot fix", None, &["backup".into()], 10).unwrap();
         assert!(hits.as_arr().unwrap().iter().any(|h| h.str_of("id").as_deref() == Some(after.as_str())));
-        assert!(crate::search::search(&v, "working", None, &["backup".into()], 10).unwrap().as_arr().unwrap().len() >= 1);
+        assert!(!crate::search::search(&v, "working", None, &["backup".into()], 10).unwrap().as_arr().unwrap().is_empty());
         // browse filters
         assert_eq!(browse(&v, None, "instashoot", true, None, None, 50).unwrap().as_arr().unwrap().len(), 3);
         // restore the pre-save backup: exact bytes, current kept first

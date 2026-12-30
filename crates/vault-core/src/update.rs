@@ -89,7 +89,7 @@ fn gather(sources: &[PathBuf]) -> DbResult<(BTreeMap<String, Src>, Vec<String>)>
             out.insert(name.clone(), Src::Disk(s.clone()));
             loose.push(name);
         } else {
-            return Err(format!("{} wasn't found", s.display()).into());
+            return Err(format!("{} wasn't found", s.display()));
         }
     }
     out.retain(|k, _| !junk(k));

@@ -101,7 +101,7 @@ mod sha_ni {
             let hgfe = _mm_shuffle_epi32(_mm_loadu_si128(h.as_ptr().add(4).cast()), 0x1B);
             let mut abef = _mm_alignr_epi8(dcba, hgfe, 8);
             let mut cdgh = _mm_blend_epi16(hgfe, dcba, 0xF0);
-            for blk in data.chunks_exact(64) {
+            for blk in data.as_chunks::<64>().0 {
                 let (abef0, cdgh0) = (abef, cdgh);
                 let p = blk.as_ptr();
                 let mut w = [_mm_setzero_si128(); 4];
@@ -164,8 +164,8 @@ impl Sha256 {
         self.blocks_portable(data);
     }
     fn blocks_portable(&mut self, data: &[u8]) {
-        for b in data.chunks_exact(64) {
-            self.block(b.try_into().unwrap());
+        for b in data.as_chunks::<64>().0 {
+            self.block(b);
         }
     }
     fn block(&mut self, blk: &[u8; 64]) {

@@ -37,6 +37,16 @@
 └───────────────────────────────────────────────────────────────┘
 ```
 
+The three biggest modules are split by what they do. Each part is private to its
+module; callers still use `files::`, `drive::` and `printers::`.
+
+* `files/`: `walk` (ignore rules, reading a folder), `scan`, `reviews`, `listing`, `import`, `edit`, `docs`
+* `drive/`: `copying`, `runs`, `reading` (check and restore)
+* `printers/`: `mqtt`, `jobs` (which job is running), `history` (finding the project, logging, moving), `discovery`, `worker`
+
+In the UI, `Files.tsx` is the list; the side panel is `FileDetails.tsx` and the
+editor `FileEditor.tsx`. The fields each project type has are in `typeFields.ts`.
+
 The TLS layer for printers lives in `crates/bambu-tls` (rustls, certificate
 pinned on first use) so the core stays dependency-free; the dev server and tests
 use plain TCP against a fake printer.

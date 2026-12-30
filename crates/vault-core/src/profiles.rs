@@ -211,7 +211,7 @@ pub fn info_json(category: &str) -> Json {
         .with("keyExts", Json::Arr(key_version_exts(category).iter().map(|e| Json::from(*e)).collect()))
 }
 
-pub fn groups_json(category: &str) -> Json {
+fn groups_json(category: &str) -> Json {
     Json::Arr(
         groups(category)
             .iter()

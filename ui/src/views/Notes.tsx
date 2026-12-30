@@ -4,7 +4,7 @@ import { call, type Note } from '../ipc';
 import { Empty, Markdown, Modal, SaveState, useAction, useAutosave, useConfirm, useContextMenu, useLoad, useResizable, useToast } from '../components/common';
 import { ago, cx, dateTime } from '../format';
 import { LinkList, LinkPicker } from './Links';
-import { resolveInternal } from './Files';
+import { resolveInternal } from './FileDetails';
 import type { ProjectCtx } from './Project';
 
 const TEMPLATE_SETS: Record<string, string[]> = {
